@@ -1,0 +1,8 @@
+Comparator Model,Mean File Gain (pp),Wilcoxon W,Raw p-value,Holm-Bonferroni p-value
+Arch A (Clock-400x + Viterbi),1.72,44.0,0.052734,0.083984
+Arch B (Pyramid-100x + Viterbi),2.61,52.0,0.004883,0.024414
+Arch C (Quantum100-Hybrid),2.05,45.0,0.041992,0.083984
+Arch D (OmniScale-256x + Viterbi),2.4,48.0,0.018555,0.055664
+BiGRU + Q100 + Viterbi (External),5.42,54.0,0.001953,0.011719
+4-Seed BiGRU + Q100 + Viterbi,3.31,51.0,0.006836,0.027344
+Overlap U-Net Stacker + Viterbi (External),6.57,55.0,0.000977,0.006836

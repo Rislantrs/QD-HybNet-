@@ -1,0 +1,25 @@
+Model Architecture,Family / Proposer,Feature Representation,Training / Decoder,Accuracy (%),Macro F1 (%),Recall (%),Precision (%),Segment F1 (%),Boundary F1 (%),Pred Segments,Train Time (s),Infer Latency (ms/1k pts)
+1. LightGBM (Regime + Physics),Tabular ML (64D),Tabular Row Features (64D),Row-Level GBDT,69.12,68.83,69.32,68.52,0.9,1.97,95108,127.0,119.676
+2. XGBoost (Regime + Physics),Tabular ML (64D),Tabular Row Features (64D),Row-Level GBDT,68.79,68.29,68.96,67.91,1.26,2.53,72151,102.7,28.072
+3. CatBoost (Regime + Physics),Tabular ML (64D),Tabular Row Features (64D),Oblivious Trees,67.23,66.5,67.44,66.09,2.23,3.92,44495,337.8,1.127
+4. Random Forest,Tabular ML (64D),Tabular Row Features (64D),Bootstrap Bagging,66.02,65.23,66.22,64.86,2.82,4.74,35531,91.5,3.6
+5. Extra Trees,Tabular ML (64D),Tabular Row Features (64D),Random Cut Splits,64.09,63.26,64.4,62.87,2.47,4.36,38973,14.7,4.514
+6. ResNet-MLP,Deep Tabular (64D),Tabular Row Features (64D),AdamW (12 Epochs),69.6,68.28,69.37,68.44,1.73,3.17,56419,41.9,0.538
+7. Bidirectional LSTM (BiLSTM),Recurrent DL (18-Ch),18-Ch Core Waveform,AdamW (16 Epochs),71.41,71.09,71.55,70.82,11.48,16.33,9648,153.2,0.304
+8. Bidirectional GRU (BiGRU),Recurrent DL (18-Ch),18-Ch Core Waveform,AdamW (16 Epochs),73.7,73.37,73.65,73.15,12.84,17.38,9096,135.6,0.287
+9. 6-Stage Dilated WaveNet-TCN,Dilated CNN (18-Ch),18-Ch Core Waveform,Cosine Annealing,72.84,72.43,72.95,72.21,3.01,4.97,35884,447.8,0.516
+10. 1D InceptionTime,SOTA 1D CNN (18-Ch),18-Ch Core Waveform,"Parallel k={3,7,15}",66.53,66.2,66.86,65.89,2.46,5.25,34029,169.0,0.368
+10b. PatchTST-1D (Modern TS Transformer),Modern TS Transformer (18-Ch),18-Ch Patch-16 Waveform,Transformer (16 Epochs),70.68,70.52,70.93,70.35,13.27,18.37,8135,38.0,0.131
+11. 1D ConvNeXt-UNet,Modern 1D CNN (18-Ch),18-Ch Core Waveform,Depthwise k=7 + GELU,63.34,63.82,64.03,64.35,2.3,6.24,29377,298.2,1.538
+12. Tuned LightGBM (Optuna),Tabular ML (64D),Tabular Row Features (64D),Bayesian TPE Tuned,69.15,68.9,69.34,68.63,0.84,1.85,101579,139.4,200.122
+13. Vanilla 1D U-Net,1D CNN (18-Ch),18-Ch Core Waveform,4-Stage Standard U-Net,71.36,71.09,71.54,70.87,5.98,10.13,17390,414.5,1.106
+14. Overlap-Window 1D U-Net Stacker,Windowed Ensemble (18-Ch),Multi-Position Window Stack,Logistic Meta-Aggregator,71.86,70.07,71.44,70.82,6.12,10.31,17032,425.8,4.885
+15a. 1D Res-UNet (18-Ch Control),Controlled SHAP Ablation (18-Ch),18-Ch Core Waveform,Top-3 Val Soup + TTA,73.58,73.35,73.58,73.22,4.83,7.79,22585,1091.6,4.363
+15b. 1D Res-UNet (24-Ch SHAP),Controlled SHAP Ablation (24-Ch),24-Ch SHAP-Guided Waveform,Top-3 Val Soup + TTA,74.99,74.31,74.79,74.24,5.83,8.73,20150,1090.2,4.336
+16. MS-SE-WaveUNet-BiGRU,Ablation Window (24-Ch),24-Ch Waveform + SE + BiGRU,EarlyStop + Top-3 Soup + TTA,75.51,75.0,75.28,74.99,10.6,13.98,11377,982.2,5.224
+"17a. Arch D Raw (Full-Trace 24-Ch, Pre-Viterbi)",Full-Trace Ablation (24-Ch),"Full-Trace (Stride 256x, No Q-Align)",5-Stage + BiGRU + TTA,77.59,77.07,77.37,76.96,11.6,15.27,10499,283.0,2.122
+17. Arch D (OmniScale-256x + Viterbi),Full-Trace Backbone (24-Ch),Full-Trace (Stride 256x) + Q100 Pool,5-Stage + BiGRU + Viterbi (gamma=1.4),78.75,78.23,78.53,78.09,72.54,86.08,1022,283.0,2.122
+18. Arch C (Quantum100-Hybrid),Frame 116D + GBDT,Frame Quantum-100 (116D),SE-UNet + LGBM/Cat + Viterbi,78.87,78.35,78.83,78.23,74.68,88.49,940,493.8,3.555
+19. Arch A (Clock-400x-SWA + Viterbi),Clock-Aligned (18-Ch),Clock-Aligned 5x5x4x2x2 + DualPool,Multi-Task + SWA + Viterbi (gamma=1.4),79.41,79.54,79.59,80.01,75.04,88.03,1000,273.1,1.974
+20. Arch B (Pyramid-100x-SWA + Viterbi),Clock-Aligned Edge (18-Ch),Exact 5x5x4=100x DilatedPyr + BiGRU,Multi-Task + SWA + Viterbi (gamma=1.4),78.58,78.55,78.58,78.9,74.77,89.67,959,239.8,1.406
+21. QD-HybNet (4-Backbone + 36-State Viterbi),Proposed 4-Backbone Ensemble,Arch A + B + C + D (Multi-Res),Log-Linear + Viterbi(gamma=1.4),81.14,81.03,81.09,81.09,77.31,89.61,967,1289.7,9.698

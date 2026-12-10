@@ -1,0 +1,53 @@
+seed: 42
+
+project:
+  name: QD-HybNet
+  repository: https://github.com/Rislantrs/QD-HybNet-
+  dataset_url: https://zindi.world/competitions/network-traffic-scenario-prediction-challenge
+
+data:
+  train_archive: data/Train_data.zip
+  train_files: 78
+  train_rows: 9658000
+  train_segments: 7748
+  test_archive: data/Test_data.zip
+  test_files: 19
+  test_rows: 2338000
+
+holdout:
+  train_files: 56
+  validation_files: 6
+  evaluation_files: 10
+  outer_confirmatory_files: 6
+  evaluation_rows: 1267000
+  outer_confirmatory_rows: 743000
+  split_manifest: results/split_manifest.json
+
+frame_decoder:
+  quantum: 100
+  minimum_frames: 3
+  transition_penalty_arch_c_standalone: 1.9
+  transition_penalty_calibrated_neural_and_ensemble: 1.4
+  state_count: 36
+
+ensemble:
+  branches:
+    - Arch A (Clock-400x)
+    - Arch B (Pyramid-100x)
+    - Arch C (Quantum100-Hybrid)
+    - Arch D (OmniScale-256x)
+  weights: [0.38, 0.23, 0.20, 0.19]
+  pooling:
+    linear_ratio: 0.55
+    log_linear_ratio: 0.45
+
+summary_metrics:
+  artifacts_verified: true
+  holdout_predictions_consistent: true
+  holdout_accuracy_pct: 81.1444
+  holdout_macro_f1_pct: 81.0291
+  outer_pool_6files_tested: true
+  outer_pool_pooled_accuracy_pct: 80.39
+  equal_structure_baselines_completed: true
+  controlled_ablations_completed: true
+  nested_5fold_full_model_training: false

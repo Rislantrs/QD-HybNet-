@@ -1,0 +1,7 @@
+Model,Accuracy (%),Macro F1 (%),Segment F1 (%),Boundary F1 (%),Pred Segments,Infer Latency (ms/1k)
+LightGBM (64D) + Q100 + Viterbi,72.65,72.18,61.69,77.59,1225,120.372
+BiGRU (18-Ch) + Q100 + Viterbi,75.63,75.27,69.78,83.3,1099,0.984
+4-Seed BiGRU Ensemble + Q100 + Viterbi,77.72,77.33,71.92,84.38,1084,1.828
+PatchTST-1D (18-Ch) + Q100 + Viterbi,72.95,72.84,65.66,75.06,1124,0.836
+Vanilla 1D U-Net (18-Ch) + Q100 + Viterbi,74.43,73.97,65.73,80.76,1207,1.814
+Overlap U-Net Stacker (18-Ch) + Q100 + Viterbi,74.45,71.78,66.13,80.45,1218,5.569

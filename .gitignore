@@ -1,0 +1,13 @@
+# Python artifacts
+__pycache__/
+*.py[cod]
+.ipynb_checkpoints/
+
+# Raw competition archives & large generated prediction arrays
+*.zip
+Train_data/
+Test_data/
+holdout_test_predictions.csv
+zindi_submission.csv
+_archive_old_versions/
+reproducibility_artifacts/

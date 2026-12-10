@@ -1,0 +1,17 @@
+Ablation Variant,Accuracy (%),Macro F1 (%),Pred Segments,Spurious Transitions,Segment F1 (%),Boundary F1 (%),Mean Delay (steps)
+1a. Arch A (Pre-Viterbi Frame Argmax),78.84,78.99,1344,345,63.0,76.38,17.8
+1b. Arch A (Post-Viterbi 36-State),79.41,79.54,1000,1,75.04,88.03,9.7
+1c. Arch D (Pre-Viterbi Row Argmax),77.59,77.07,10499,9500,11.6,15.27,31.4
+1d. Arch D (Post-Viterbi 36-State),78.75,78.23,1022,23,72.54,86.08,12.7
+1e. QD-HybNet (Pre-Viterbi Ensemble),80.77,80.66,1210,211,68.09,80.83,14.9
+1f. QD-HybNet (Post-Viterbi 36-State),81.14,81.03,967,0,77.31,89.61,6.7
+2a. ResUNet1D Controlled (18-Ch Core),73.58,73.35,22585,21586,4.83,7.79,48.9
+2b. ResUNet1D Controlled (24-Ch SHAP),74.99,74.31,20150,19151,5.83,8.73,43.1
+3a. QD-HybNet WITHOUT GBDT (Neural-Only),80.88,80.78,969,0,77.24,89.83,6.9
+3b. QD-HybNet WITH GBDT (Full Cross-Paradigm),81.14,81.03,967,0,77.31,89.61,6.7
+4a. Subset: Arch A Only,79.41,79.54,1000,1,75.04,88.03,9.7
+4b. Subset: Arch A + B,80.54,80.54,969,0,76.73,89.52,8.1
+4c. Subset: Arch A + B + D (No Arch C),81.07,80.96,968,0,77.48,89.47,8.7
+4d. Full A+B+C+D (Linear Pooling 1.0/0.0),81.06,80.92,964,0,77.53,89.85,6.7
+4e. Full A+B+C+D (Geometric Pooling 0.0/1.0),80.98,80.88,973,0,77.08,89.44,7.2
+4f. Full A+B+C+D (Hybrid Pooling 0.55/0.45),81.14,81.03,967,0,77.31,89.61,6.7
