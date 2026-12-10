@@ -6,11 +6,11 @@ project:
   dataset_url: https://zindi.world/competitions/network-traffic-scenario-prediction-challenge
 
 data:
-  train_archive: data/Train_data.zip
+  train_archive: ../01_Data/Train_data.zip
   train_files: 78
   train_rows: 9658000
   train_segments: 7748
-  test_archive: data/Test_data.zip
+  test_archive: ../01_Data/Test_data.zip
   test_files: 19
   test_rows: 2338000
 

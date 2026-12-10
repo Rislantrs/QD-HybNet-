@@ -35,9 +35,17 @@ Outputs are fused via mixed linear/log-linear opinion pooling (`0.55 / 0.45`) an
 ├── REPRODUCIBILITY.md
 ├── config.yaml
 ├── requirements.txt
-├── qd_hybnet_experiment.ipynb      # Main training, baseline, ablation, statistical, and plot notebook
-├── experiment_tools.py             # Reusable Q-pooling, Viterbi, segmentation, bootstrap, and Holm-Wilcoxon utilities
-├── audit_artifacts.py              # CLI integrity verification for dataset ZIPs, manifests, and prediction CSVs
+├── qd_hybnet/                       # Clean modular research codebase
+│   ├── __init__.py
+│   ├── data.py                     # Configuration, seeding, ingestion, structural audit & splits
+│   ├── features.py                 # 18-Ch, 24-Ch SHAP, 64D tabular & 116D Q100 feature engines
+│   ├── models.py                   # Baseline architectures and Arch A–D backbones
+│   ├── training.py                 # Training loops, SWA, TTA, and inference helpers
+│   ├── evaluation.py               # 36-state Viterbi decoders, segmentation metrics & statistics
+│   └── pipelines.py                # Ablation suite, streaming benchmark, CV check & export
+├── qd_hybnet_experiment.ipynb      # Main end-to-end experiment runner notebook
+├── experiment_tools.py             # Dependency-free evaluation utilities
+├── audit_artifacts.py              # CLI integrity verification for dataset ZIPs and predictions
 ├── test_experiment_tools.py        # Standard-library unit tests
 └── results/                        # Audited CSV benchmark tables and JSON summaries
     ├── artifact_audit.json
