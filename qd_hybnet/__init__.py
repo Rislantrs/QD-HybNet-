@@ -35,10 +35,13 @@ _EXPORTS = {
     "holm_bonferroni_correction": (".evaluation", "holm_bonferroni_correction"),
     "compute_operational_metrics": (".evaluation", "compute_operational_metrics"),
     "count_params_and_mb": (".evaluation", "count_params_and_mb"),
-    # Causal & AQM simulation (pure stdlib)
+    # Causal, HSMM & AQM simulation (pure stdlib)
     "infer_trace_queue_params": (".aqm_core", "infer_trace_queue_params"),
     "causal_step_regime_schedule": (".aqm_core", "causal_step_regime_schedule"),
     "simulate_aqm_trace": (".aqm_core", "simulate_aqm_trace"),
+    "estimate_hsmm_priors_from_labels": (".hsmm_core", "estimate_hsmm_priors_from_labels"),
+    "decode_hsmm_fixed_lag": (".hsmm_core", "decode_hsmm_fixed_lag"),
+    "expand_frames_to_steps": (".hsmm_core", "expand_frames_to_steps"),
 }
 
 __all__ = list(_EXPORTS.keys())
