@@ -22,6 +22,7 @@ from .aqm_core import (
     infer_trace_queue_params,
     simulate_aqm_trace,
 )
+from .causal_models import CausalWaveNetTCN
 from .cdas_model import (
     CDASBackbone,
     DualHeadTemperatureScaler,
@@ -40,6 +41,7 @@ from .hsmm_core import (
     estimate_hsmm_priors_from_labels,
     expand_frames_to_steps,
 )
+from .streaming_decoders import apply_causal_decoder, tune_causal_decoders_on_val
 from .training import average_state_dicts
 
 
@@ -337,6 +339,7 @@ def run_cdas_5seed_experiment(
         t_scaler = DualHeadTemperatureScaler().fit(
             np.vstack(val_ls), np.vstack(val_lr), np.concatenate(val_y)
         )
+        val_scen_probs = [t_scaler.apply_softmax(lv, t_scaler.t_scen) for lv in val_ls]
         val_reg_probs = [t_scaler.apply_softmax(lr_v, t_scaler.t_reg) for lr_v in val_lr]
         tau_conf = calibrate_aqm_confidence_gate(val_file_dfs, val_reg_probs)
 
@@ -397,6 +400,10 @@ def run_cdas_5seed_experiment(
             "model": mdl,
             "temp_scaler": t_scaler,
             "tau_conf": tau_conf,
+            "train_time_s": tr_t,
+            "infer_time_s": inf_t,
+            "val_scen_probs": val_scen_probs,
+            "val_reg_probs": val_reg_probs,
             "scen_probs": scen_probs,
             "reg_probs": reg_probs,
             "preds_l0": preds_l0,
@@ -474,8 +481,289 @@ def run_phase_shift_robustness_cdas(last_bundle, priors, test_file_dfs):
     return pd.DataFrame(rows)
 
 
-def run_cdas_aqm_suite(last_bundle, priors, test_file_dfs, artifacts_dir="./reproducibility_artifacts_cdas"):
-    """Evaluate closed-loop AQM with direct head, confidence gating, and fixed-lag curves."""
+def _infer_single_head_full_trace(model, df_single, global_scaler, device, n_core_ch=18):
+    """Run strictly causal single-pass full-trace inference returning raw (N, C) logits."""
+    model.eval()
+    x_2d = (
+        global_scaler.transform(df_single[CORE_18_CHANNELS].fillna(0).values)
+        if len(global_scaler.mean_) == n_core_ch
+        else global_scaler.transform(
+            np.hstack([df_single[CORE_18_CHANNELS].fillna(0).values, np.zeros((len(df_single), len(global_scaler.mean_) - n_core_ch), dtype=np.float32)])
+        )[:, :n_core_ch]
+    )
+    x_in = x_2d.T.astype(np.float32)
+    measure_gpu_sync()
+    t0 = time.perf_counter()
+    with torch.no_grad():
+        bx = torch.tensor(x_in, dtype=torch.float32, device=device).unsqueeze(0)
+        logits_np = model(bx)[0].T.cpu().numpy()
+    measure_gpu_sync()
+    return logits_np, time.perf_counter() - t0
+
+
+def train_wavenet_tcn_comparator(
+    train_tensors,
+    val_tensors,
+    val_file_dfs,
+    test_file_dfs,
+    global_scaler,
+    device,
+    seed=42,
+    epochs=16,
+    seq_len=4096,
+    stride=1536,
+    n_core_ch=18,
+):
+    """Train CausalWaveNetTCN comparator on identical 18-Ch data with Val temperature scaling."""
+    seed_everything(seed)
+    train_18 = [(x[:n_core_ch], y) for x, y in train_tensors]
+    val_18 = [(x[:n_core_ch], y) for x, y in val_tensors]
+    tr_loader = DataLoader(CachedSegmentDataset(train_18, seq_len=seq_len, stride=stride, n_channels=n_core_ch, channels_first=True), batch_size=24, shuffle=True)
+    va_loader = DataLoader(CachedSegmentDataset(val_18, seq_len=seq_len, stride=2048, n_channels=n_core_ch, channels_first=True), batch_size=24, shuffle=False)
+
+    model = CausalWaveNetTCN(in_c=n_core_ch, num_classes=12).to(device)
+    crit_tr = nn.CrossEntropyLoss(label_smoothing=0.03)
+    crit_va = nn.CrossEntropyLoss()
+    opt = optim.AdamW(model.parameters(), lr=2e-3, weight_decay=1e-4)
+    sched = optim.lr_scheduler.CosineAnnealingLR(opt, T_max=epochs, eta_min=1e-5)
+
+    top3 = []
+    measure_gpu_sync()
+    t0 = time.perf_counter()
+    for _ in range(epochs):
+        model.train()
+        for bx, by in tr_loader:
+            bx, by = bx.to(device), by.to(device)
+            opt.zero_grad()
+            loss = crit_tr(model(bx), by)
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+            opt.step()
+        sched.step()
+
+        model.eval()
+        vls = []
+        with torch.no_grad():
+            for bx, by in va_loader:
+                vls.append(crit_va(model(bx.to(device)), by.to(device)).item())
+        mean_vl = float(np.mean(vls))
+        if len(top3) < 3 or mean_vl < top3[-1][0]:
+            top3.append((mean_vl, {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}))
+            top3.sort(key=lambda x: x[0])
+            top3 = top3[:3]
+
+    if top3:
+        avg_sd = average_state_dicts([sd for _, sd in top3])
+        model.load_state_dict({k: v.to(device) for k, v in avg_sd.items()})
+    measure_gpu_sync()
+    train_time = time.perf_counter() - t0
+
+    val_logits = [_infer_single_head_full_trace(model, df_v, global_scaler, device, n_core_ch)[0] for _, df_v in val_file_dfs]
+    val_y = np.concatenate([df_v["label"].values.astype(np.int64) for _, df_v in val_file_dfs])
+    all_vl = np.vstack(val_logits)
+    step = max(1, len(val_y) // 100000)
+    temp_s = DualHeadTemperatureScaler._fit_one_temperature(all_vl[::step], val_y[::step])
+
+    val_probs = [DualHeadTemperatureScaler.apply_softmax(lv, temp_s) for lv in val_logits]
+    test_probs, inf_time = [], 0.0
+    for _, df_t in test_file_dfs:
+        lt, dt = _infer_single_head_full_trace(model, df_t, global_scaler, device, n_core_ch)
+        test_probs.append(DualHeadTemperatureScaler.apply_softmax(lt, temp_s))
+        inf_time += dt
+
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+    print(f"CausalWaveNetTCN Comparator Ready -> Train: {train_time:.1f}s | Infer: {inf_time:.3f}s | T_scen={temp_s:.2f}")
+    return {
+        "model": model,
+        "temp_scen": temp_s,
+        "val_probs": val_probs,
+        "test_probs": test_probs,
+        "train_time_s": train_time,
+        "infer_time_s": inf_time,
+    }
+
+
+def evaluate_decoder_suite(
+    last_bundle,
+    priors,
+    val_file_dfs,
+    test_file_dfs,
+    wavenet_bundle=None,
+    artifacts_dir="./reproducibility_artifacts_cdas",
+):
+    """Tune & benchmark diverse causal zero-lookahead decoders across CDAS and optional WaveNet-TCN."""
+    os.makedirs(artifacts_dir, exist_ok=True)
+    q_est = priors["Q_est"]
+    val_labels = [df_v["label"].values.astype(np.int64) for _, df_v in val_file_dfs]
+    y_test_list = [df_f["label"].values.astype(np.int64) for _, df_f in test_file_dfs]
+    file_lens = [len(y) for y in y_test_list]
+    unified_y = np.concatenate(y_test_list)
+    n_test = len(unified_y)
+
+    # Tune step-causal decoders strictly on VAL_FILES
+    val_tuning_summary = {}
+    cdas_best_cfg, cdas_val_rep = tune_causal_decoders_on_val(
+        last_bundle["val_scen_probs"], val_labels, train_priors=priors
+    )
+    val_tuning_summary["CDAS"] = cdas_val_rep
+
+    rows = []
+    preds_by_mode = {}
+    aqm_inputs = {}
+
+    def _record_variant(backbone_tag, dec_name, mode_tag, is_causal, preds_l, raw_infer_s, post_s, step_probs_for_aqm=None, use_labels_for_aqm=True):
+        pa = np.concatenate(preds_l)
+        acc = accuracy_score(unified_y, pa) * 100.0
+        mf1 = f1_score(unified_y, pa, average="macro") * 100.0
+        reg_acc = accuracy_score(unified_y // 4, pa // 4) * 100.0
+        sm = compute_segmentation_metrics(unified_y, pa, Q=q_est)
+        lat_total = ((raw_infer_s + post_s) * 1000.0) / (n_test / 1000.0)
+        lat_post = (post_s * 1000.0) / (n_test / 1000.0)
+        bal_score = 0.65 * mf1 + 0.35 * sm["Segment F1 (%)"]
+        full_label = f"{backbone_tag} + {dec_name}"
+        rows.append(
+            {
+                "Backbone": backbone_tag,
+                "Decoder / Smoother": dec_name,
+                "Mode": mode_tag,
+                "Strictly Causal": is_causal,
+                "Accuracy (%)": round(acc, 2),
+                "Macro F1 (%)": round(mf1, 2),
+                "3-Regime Acc (%)": round(reg_acc, 2),
+                "Segment F1 (%)": sm["Segment F1 (%)"],
+                "Boundary F1 (%)": sm["Boundary F1 (%)"],
+                "Pred Segments": sm["Pred Segments"],
+                "Mean Delay (steps)": sm["Mean Delay (steps)"],
+                "Balanced Score": round(bal_score, 2),
+                "Post Lat (ms/1k)": round(lat_post, 3),
+                "Total Lat (ms/1k)": round(lat_total, 3),
+            }
+        )
+        preds_by_mode[full_label] = preds_l
+        if is_causal:
+            aqm_inputs[full_label] = {
+                "step_probs": None if use_labels_for_aqm else step_probs_for_aqm,
+                "step_labels": preds_l if use_labels_for_aqm else None,
+            }
+
+    cdas_inf_s = float(last_bundle.get("infer_time_s", 0.0))
+    step_decoder_specs = [
+        ("step_raw", "Step-Raw (argmax, lag=0)", "Step-Causal (lag=0)", False),
+        ("ema", "Causal EMA (Val-tuned, lag=0)", "Step-Causal (lag=0)", False),
+        ("hysteresis", "Adaptive Hysteresis (Val-tuned, lag=0)", "Step-Causal (lag=0)", True),
+        ("sticky_markov", "Sticky Markov Filter Q=1 (Val-tuned, lag=0)", "Step-Causal (lag=0)", True),
+        ("bocpd", "BOCPD Segment Pooling (lag=0)", "Step-Causal (lag=0)", False),
+        ("bocpd_hysteresis", "BOCPD + Adaptive Hysteresis (lag=0)", "Step-Causal (lag=0)", True),
+    ]
+    for d_key, d_title, m_tag, use_lbl_aqm in step_decoder_specs:
+        t0 = time.perf_counter()
+        p_l, sm_p = apply_causal_decoder(
+            last_bundle["scen_probs"], d_key, cdas_best_cfg.get(d_key), train_priors=priors
+        )
+        post_dt = time.perf_counter() - t0
+        _record_variant("CDAS", d_title, m_tag, True, p_l, cdas_inf_s, post_dt, step_probs_for_aqm=sm_p, use_labels_for_aqm=use_lbl_aqm)
+
+    # HSMM causal & offline reference variants on CDAS
+    for d_title, m_tag, is_c, g_stride, lag_v in [
+        ("Grid-Free Online HSMM (Q=20, lag=0)", "Frame-Causal (Q=20, lag=0)", True, 20, 0),
+        (f"Causal Online HSMM (Q={q_est}, lag=0)", f"Frame-Causal (Q={q_est}, lag=0)", True, None, 0),
+        (f"Causal Online HSMM (Q={q_est}, lag=1)", f"Frame-Causal (Q={q_est}, lag=1)", True, None, 1),
+        (f"Offline HSMM (Q={q_est}, Upper Ref)", "Offline Non-Causal", False, None, None),
+    ]:
+        t0 = time.perf_counter()
+        p_h = decode_cdas_predictions_with_mode(
+            last_bundle["scen_probs"], priors, file_lens, grid_stride=g_stride, lookahead_lag=lag_v
+        )
+        post_dt = time.perf_counter() - t0
+        _record_variant("CDAS", d_title, m_tag, is_c, p_h, cdas_inf_s, post_dt, use_labels_for_aqm=True)
+
+    # Optional CausalWaveNetTCN head-to-head comparison
+    if wavenet_bundle is not None:
+        wn_best_cfg, wn_val_rep = tune_causal_decoders_on_val(
+            wavenet_bundle["val_probs"], val_labels, train_priors=priors
+        )
+        val_tuning_summary["CausalWaveNetTCN"] = wn_val_rep
+        wn_inf_s = float(wavenet_bundle.get("infer_time_s", 0.0))
+        for d_key, d_title, m_tag, use_lbl_aqm in step_decoder_specs:
+            t0 = time.perf_counter()
+            p_l, sm_p = apply_causal_decoder(
+                wavenet_bundle["test_probs"], d_key, wn_best_cfg.get(d_key), train_priors=priors
+            )
+            post_dt = time.perf_counter() - t0
+            _record_variant("WaveNet-TCN", d_title, m_tag, True, p_l, wn_inf_s, post_dt, step_probs_for_aqm=sm_p, use_labels_for_aqm=use_lbl_aqm)
+
+        # Also add Grid-Free Q=20 & Causal HSMM Q_est on WaveNet-TCN
+        for d_title, m_tag, g_stride, lag_v in [
+            ("Grid-Free Online HSMM (Q=20, lag=0)", "Frame-Causal (Q=20, lag=0)", 20, 0),
+            (f"Causal Online HSMM (Q={q_est}, lag=0)", f"Frame-Causal (Q={q_est}, lag=0)", None, 0),
+        ]:
+            t0 = time.perf_counter()
+            p_h = decode_cdas_predictions_with_mode(
+                wavenet_bundle["test_probs"], priors, file_lens, grid_stride=g_stride, lookahead_lag=lag_v
+            )
+            post_dt = time.perf_counter() - t0
+            _record_variant("WaveNet-TCN", d_title, m_tag, True, p_h, wn_inf_s, post_dt, use_labels_for_aqm=True)
+
+    df_suite = pd.DataFrame(rows)
+    df_suite.to_csv(os.path.join(artifacts_dir, "cdas_full_decoder_benchmark.csv"), index=False)
+    with open(os.path.join(artifacts_dir, "cdas_val_decoder_tuning.json"), "w", encoding="utf-8") as ft:
+        json.dump(val_tuning_summary, ft, indent=2)
+
+    # Identify strictly causal winners
+    df_causal_only = df_suite[df_suite["Strictly Causal"]].copy()
+    best_bal_row = df_causal_only.sort_values("Balanced Score", ascending=False).iloc[0]
+    best_acc_row = df_causal_only.sort_values("Accuracy (%)", ascending=False).iloc[0]
+    best_seg_row = df_causal_only.sort_values("Segment F1 (%)", ascending=False).iloc[0]
+    best_bal_name = f"{best_bal_row['Backbone']} + {best_bal_row['Decoder / Smoother']}"
+
+    print("\n=== STRICTLY CAUSAL WINNERS SUMMARY ===")
+    print(f"  Highest Accuracy      : {best_acc_row['Backbone']} + {best_acc_row['Decoder / Smoother']} ({best_acc_row['Accuracy (%)']:.2f}%, SegF1={best_acc_row['Segment F1 (%)']:.2f}%)")
+    print(f"  Highest Continuity    : {best_seg_row['Backbone']} + {best_seg_row['Decoder / Smoother']} (SegF1={best_seg_row['Segment F1 (%)']:.2f}%, Delay={best_seg_row['Mean Delay (steps)']:.1f})")
+    print(f"  Best Pareto Balanced  : {best_bal_name} (Bal={best_bal_row['Balanced Score']:.2f}, Acc={best_bal_row['Accuracy (%)']:.2f}%, SegF1={best_bal_row['Segment F1 (%)']:.2f}%, Delay={best_bal_row['Mean Delay (steps)']:.1f})")
+
+    # Plot 2-panel Pareto frontier across all evaluated modes
+    fig, axes = plt.subplots(1, 2, figsize=(14.5, 5.5))
+    for ax_idx, (x_col, x_lbl, title_sfx) in enumerate([
+        ("Segment F1 (%)", "Segment-Level F1 (IoU >= 0.5, %) [Higher = Better]", "(a) Classification Accuracy vs. Continuity"),
+        ("Mean Delay (steps)", "Mean Transition Detection Delay (steps) [Lower = Faster]", "(b) Accuracy vs. Reaction Speed"),
+    ]):
+        ax = axes[ax_idx]
+        for idx_r, r in df_suite.iterrows():
+            c = "crimson" if not r["Strictly Causal"] else ("teal" if r["Backbone"] == "WaveNet-TCN" else "navy")
+            mk = "X" if not r["Strictly Causal"] else ("^" if r["Backbone"] == "WaveNet-TCN" else "o")
+            xv = r[x_col]
+            yv = r["Accuracy (%)"]
+            ax.scatter(xv, yv, color=c, marker=mk, s=95, alpha=0.88)
+            short = f"{r['Backbone']}: {r['Decoder / Smoother'].split(' (')[0]}"
+            dy = 7 if idx_r % 2 == 0 else -11
+            ax.annotate(short, (xv, yv), xytext=(5, dy), textcoords="offset points", fontsize=7.2, alpha=0.9)
+        ax.set_xlabel(x_lbl)
+        ax.set_ylabel("Top-1 Accuracy (%)")
+        ax.set_title(title_sfx)
+        ax.grid(True, alpha=0.3)
+    fig.suptitle("Causal Streaming Decoder Variety: Accuracy, Continuity & Delay Pareto Frontier", fontsize=12)
+    plt.tight_layout()
+    plt.savefig(os.path.join(artifacts_dir, "fig_cdas_decoder_pareto.png"), dpi=300)
+    plt.show()
+
+    return df_suite, {
+        "val_tuning": val_tuning_summary,
+        "preds_by_mode": preds_by_mode,
+        "aqm_inputs": aqm_inputs,
+        "best_balanced_name": best_bal_name,
+        "best_balanced_preds": preds_by_mode[best_bal_name],
+    }
+
+
+def run_cdas_aqm_suite(
+    last_bundle,
+    priors,
+    test_file_dfs,
+    suite_bundle=None,
+    artifacts_dir="./reproducibility_artifacts_cdas",
+):
+    """Evaluate closed-loop AQM across direct head, confidence gating, HSMM, and step decoders."""
     q_est = priors["Q_est"]
     tau_conf = last_bundle["tau_conf"]
     scen_probs = last_bundle["scen_probs"]
@@ -512,6 +800,22 @@ def run_cdas_aqm_suite(last_bundle, priors, test_file_dfs, artifacts_dir="./repr
         row.update(_agg(res))
         aqm_rows.append(row)
 
+    # Evaluate all newly tuned step-causal decoders (EMA, Hysteresis, Sticky Markov, BOCPD, BOCPD+Hyst, WaveNet-TCN)
+    if suite_bundle is not None and "aqm_inputs" in suite_bundle:
+        for mode_label, aqm_src in suite_bundle["aqm_inputs"].items():
+            if "Online HSMM" in mode_label and mode_label.startswith("CDAS"):
+                continue  # covered below with direct + ConfGate pair
+            res_d = []
+            for idx, ((_, df), (vc, bm)) in enumerate(zip(test_file_dfs, trace_params)):
+                if aqm_src["step_probs"] is not None:
+                    sched = causal_step_regime_schedule(len(df), step_probs=aqm_src["step_probs"][idx])
+                else:
+                    sched = causal_step_regime_schedule(len(df), step_labels=aqm_src["step_labels"][idx])
+                res_d.append(simulate_aqm_trace(df["portPktIn"].values, vc, bm, policy="adaptive_regime", causal_schedule=sched))
+            row_d = {"Controller": f"3. {mode_label}"}
+            row_d.update(_agg(res_d))
+            aqm_rows.append(row_d)
+
     # Frame-causal HSMM decoded schedules across lookahead lags L=0, 1, 2
     for lag_k in [0, 1, 2]:
         file_lens = [len(df) for _, df in test_file_dfs]
@@ -547,25 +851,55 @@ def run_cdas_aqm_suite(last_bundle, priors, test_file_dfs, artifacts_dir="./repr
     df_aqm = pd.DataFrame(aqm_rows)
     df_aqm.to_csv(os.path.join(artifacts_dir, "cdas_aqm_benchmark.csv"), index=False)
 
-    fig, axes = plt.subplots(1, 2, figsize=(13, 5))
+    fig, axes = plt.subplots(1, 2, figsize=(14, 5.5))
+    key_tags = (
+        "0a. Drop-Tail",
+        "0b. Static RED",
+        "1a. CDAS Direct",
+        "1b. CDAS Conf-Gated",
+        "2a. CDAS HSMM AQM (L=0",
+        "2a. CDAS HSMM AQM (L=2",
+        "Adaptive Hysteresis",
+        "BOCPD Segment",
+        "WaveNet-TCN + Step-Raw",
+        "Z. Oracle",
+    )
     for ax_idx, (x_col, x_scale, x_lbl, title_sfx) in enumerate([
         ("p99_queue", 1000.0, "P99 Tail Queue Length (k packets) [Lower = Better]", "(a) Mean vs. P99 Tail Queue"),
         ("early_aqm_drop_pct", 1.0, "Early AQM Marking/Drop Rate (%)", "(b) Delay vs. Early Drop Trade-Off"),
     ]):
         ax = axes[ax_idx]
-        for idx_r, r in df_aqm.iterrows():
+        ann_cnt = 0
+        for _, r in df_aqm.iterrows():
             name = r["Controller"]
-            c = "red" if "Drop-Tail" in name else ("orange" if "Static" in name else ("green" if "Conf-Gated" in name or "ConfGate" in name else ("purple" if "Oracle" in name else "steelblue")))
+            c = "red" if "Drop-Tail" in name else (
+                "orange" if "Static" in name else (
+                    "green" if "Conf-Gated" in name or "ConfGate" in name else (
+                        "purple" if "Oracle" in name else (
+                            "teal" if "WaveNet-TCN" in name else "steelblue"
+                        )
+                    )
+                )
+            )
+            mk = "s" if ("Drop-Tail" in name or "Static" in name) else (
+                "*" if ("Oracle" in name or "Conf-Gated" in name or "Hysteresis" in name or "BOCPD Segment" in name) else "o"
+            )
             xv = r[x_col] / x_scale
             yv = r["mean_queue"] / 1000.0
-            ax.scatter(xv, yv, color=c, s=110, alpha=0.88)
-            dy = 6 if idx_r % 2 == 0 else -12
-            ax.annotate(name, (xv, yv), xytext=(6, dy), textcoords="offset points", fontsize=7.5)
+            ax.scatter(xv, yv, color=c, marker=mk, s=130 if mk == "*" else 80, alpha=0.88)
+            if any(name.startswith(t) or t in name for t in key_tags):
+                dy = 9 if ann_cnt % 2 == 0 else -13
+                dx = -70 if ("Drop-Tail" in name or "L=2" in name) else 7
+                ax.annotate(
+                    name.replace("3. ", ""), (xv, yv), xytext=(dx, dy), textcoords="offset points",
+                    fontsize=7.2, arrowprops={"arrowstyle": "-", "alpha": 0.4, "lw": 0.7}
+                )
+                ann_cnt += 1
         ax.set_xlabel(x_lbl)
         ax.set_ylabel("Mean Router Queue Length (k packets)")
         ax.set_title(title_sfx)
         ax.grid(True, alpha=0.3)
-    fig.suptitle("CDAS Closed-Loop AQM Performance (Confidence Gate vs Baselines)", fontsize=12)
+    fig.suptitle("CDAS Closed-Loop AQM Performance Across Causal Decoders & Backbones", fontsize=12)
     plt.tight_layout()
     plt.savefig(os.path.join(artifacts_dir, "fig_cdas_aqm_tradeoff.png"), dpi=300)
     plt.show()
@@ -592,6 +926,8 @@ def export_cdas_datasets_and_zindi(
     device,
     config,
     zindi_test_dir="/kaggle/input/datasets/mrislantristansyah/jaringan/Test_data",
+    eval_preds_override=None,
+    eval_tag="Causal HSMM L=0",
 ):
     """Export holdout predictions, bootstrap CI, 6-file outer pool, and optional Zindi submission CSV."""
     out_dir = config["artifacts_dir"]
@@ -603,14 +939,14 @@ def export_cdas_datasets_and_zindi(
 
     # 2. Export holdout_test_predictions.csv (matching old notebook exact schema)
     file_trues = [df_f["label"].values.astype(np.int64) for _, df_f in test_file_dfs]
-    preds_eval_list = last_bundle["preds_l0"]
+    preds_eval_list = eval_preds_override if eval_preds_override is not None else last_bundle["preds_l0"]
     boot_stats = file_level_bootstrap_ci(file_trues, preds_eval_list, n_boot=1000, seed=config["random_seed"])
     per_file_accs = {
         test_file_dfs[i][0]: round(float(accuracy_score(file_trues[i], preds_eval_list[i]) * 100.0), 4)
         for i in range(len(test_file_dfs))
     }
     with open(os.path.join(out_dir, "bootstrap_ci.json"), "w", encoding="utf-8") as fb:
-        json.dump({"boot_stats": boot_stats, "per_file_acc_pct": per_file_accs}, fb, indent=2)
+        json.dump({"eval_tag": eval_tag, "boot_stats": boot_stats, "per_file_acc_pct": per_file_accs}, fb, indent=2)
 
     eval_records = []
     for (file_id, df_f), p_slice in zip(test_file_dfs, preds_eval_list):
@@ -627,7 +963,7 @@ def export_cdas_datasets_and_zindi(
             )
     eval_df = pd.DataFrame(eval_records)
     eval_df.to_csv(os.path.join(out_dir, "holdout_test_predictions.csv"), index=False)
-    print(f"Saved holdout_test_predictions.csv ({len(eval_df):,} rows) | Causal L=0 Boot CI: {boot_stats['Acc 95% CI']}")
+    print(f"Saved holdout_test_predictions.csv ({len(eval_df):,} rows, {eval_tag}) | Boot CI: {boot_stats['Acc 95% CI']}")
 
     # 3. Confirmatory 6-file outer pool
     used_set = set(train_files) | set(val_files) | set(eval_test_files)

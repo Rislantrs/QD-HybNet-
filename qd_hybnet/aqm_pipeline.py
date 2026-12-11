@@ -364,12 +364,18 @@ def evaluate_causal_model_record(
     step_probs_list=None,
     completed_frame_probs_list=None,
     lookahead_lag=0,
+    custom_step_preds_list=None,
+    custom_eval_mode=None,
 ):
-    """Evaluate causal step-level or completed-frame streaming classification accuracy & segmentation."""
+    """Evaluate causal step-level, decoded-step, or completed-frame streaming classification & segmentation."""
     t_post0 = time.perf_counter()
-    if step_probs_list is not None:
+    if custom_step_preds_list is not None:
+        raw_preds = np.concatenate([np.asarray(p, dtype=np.int64) for p in custom_step_preds_list])
+        eval_mode = custom_eval_mode or "Step-Causal Post-Processed (lag=0 steps)"
+        aqm_sched_mode = "step_labels"
+    elif step_probs_list is not None:
         raw_preds = np.concatenate([np.argmax(pr, axis=1) for pr in step_probs_list])
-        eval_mode = "Step-Causal (lag=0 steps)"
+        eval_mode = custom_eval_mode or "Step-Causal (lag=0 steps)"
         aqm_sched_mode = "step"
     elif completed_frame_probs_list is not None:
         # Strictly causal completed-frame decoding: frame m prediction emits at (m+1)*Q - 1;
@@ -417,6 +423,7 @@ def evaluate_causal_model_record(
         "_aqm_mode": aqm_sched_mode,
         "_lookahead_lag": lookahead_lag,
         "_step_probs": step_probs_list,
+        "_step_labels": custom_step_preds_list,
         "_frame_probs": completed_frame_probs_list,
     }
     print(
@@ -457,6 +464,8 @@ def run_aqm_closed_loop_all_models(causal_records, test_file_dfs, Q=100, artifac
         for idx, ((_, df_f), (v_cap, b_max)) in enumerate(zip(test_file_dfs, trace_params)):
             if rec["_aqm_mode"] == "step":
                 sched = causal_step_regime_schedule(len(df_f), step_probs=rec["_step_probs"][idx], Q=Q)
+            elif rec["_aqm_mode"] == "step_labels":
+                sched = causal_step_regime_schedule(len(df_f), step_labels=rec["_step_labels"][idx], Q=Q)
             else:
                 sched = causal_step_regime_schedule(
                     len(df_f),
@@ -502,10 +511,13 @@ def run_aqm_closed_loop_all_models(causal_records, test_file_dfs, Q=100, artifac
         "0a. Baseline: Drop-Tail (FIFO)": (-10, -14),
         "0b. Baseline: Static RED": (-10, 10),
         "9. Causal WaveNet-TCN (18-Ch)": (8, 12),
+        "9c. Causal WaveNet-TCN + Hysteresis (lag=0)": (10, 4),
         "1b. LightGBM + Streaming Viterbi (lag=0)": (8, -12),
         "20. Causal Arch B (Edge Pyr-100x+Vit)": (8, 8),
         "21. Causal QD-HybNet (StreamVit lag=0)": (8, -4),
         "21. Causal QD-HybNet (StreamVit lag=2)": (-80, 12),
+        "22. Causal CDASBackbone (Step-Raw 18-Ch)": (10, -10),
+        "22d. Causal CDAS + BOCPD+Hyst (lag=0)": (10, 16),
         "Z. Oracle Ground-Truth Regime AQM": (8, -16),
     }
 

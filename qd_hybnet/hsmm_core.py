@@ -73,6 +73,7 @@ def estimate_hsmm_priors_from_labels(
         grid_mode = "grid_free"
 
     min_run_steps = min(length for _, length in all_runs)
+    mean_run_steps = sum(length for _, length in all_runs) / len(all_runs)
     # Use floor/max(1) so short segments still satisfy training lower duration bound
     d_min_est = max(1, min_run_steps // q_est)
 
@@ -130,6 +131,7 @@ def estimate_hsmm_priors_from_labels(
         "grid_mode": grid_mode,
         "alignment_ratio": round(float(aligned_ratio), 6),
         "min_run_steps": int(min_run_steps),
+        "mean_run_steps": round(float(mean_run_steps), 2),
         "D_min_est": int(d_min_est),
         "log_init": log_init,
         "log_stay": log_stay,

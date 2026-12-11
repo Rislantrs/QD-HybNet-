@@ -42,6 +42,15 @@ _EXPORTS = {
     "estimate_hsmm_priors_from_labels": (".hsmm_core", "estimate_hsmm_priors_from_labels"),
     "decode_hsmm_fixed_lag": (".hsmm_core", "decode_hsmm_fixed_lag"),
     "expand_frames_to_steps": (".hsmm_core", "expand_frames_to_steps"),
+    # Causal step-level streaming decoders (pure stdlib + optional numpy)
+    "fast_segment_f1": (".streaming_decoders", "fast_segment_f1"),
+    "decode_causal_ema": (".streaming_decoders", "decode_causal_ema"),
+    "decode_causal_hysteresis": (".streaming_decoders", "decode_causal_hysteresis"),
+    "decode_causal_sticky_markov": (".streaming_decoders", "decode_causal_sticky_markov"),
+    "decode_causal_bocpd": (".streaming_decoders", "decode_causal_bocpd"),
+    "decode_causal_bocpd_hysteresis": (".streaming_decoders", "decode_causal_bocpd_hysteresis"),
+    "apply_causal_decoder": (".streaming_decoders", "apply_causal_decoder"),
+    "tune_causal_decoders_on_val": (".streaming_decoders", "tune_causal_decoders_on_val"),
 }
 
 __all__ = list(_EXPORTS.keys())
