@@ -37,6 +37,9 @@ Outputs are fused via mixed linear/log-linear opinion pooling (`0.55 / 0.45`) an
 ├── requirements.txt
 ├── qd_hybnet/                       # Clean modular research codebase
 │   ├── __init__.py
+│   ├── aqm_core.py                 # Dependency-free discrete-time queue & adaptive RED/AQM simulator
+│   ├── aqm_pipeline.py             # Causal streaming evaluation & trace-driven AQM benchmark suite
+│   ├── causal_models.py            # Strictly causal 1D Conv/RNN/Attention variants of Arch A–D & baselines
 │   ├── data.py                     # Configuration, seeding, ingestion, structural audit & splits
 │   ├── features.py                 # 18-Ch, 24-Ch SHAP, 64D tabular & 116D Q100 feature engines
 │   ├── models.py                   # Baseline architectures and Arch A–D backbones
@@ -44,8 +47,10 @@ Outputs are fused via mixed linear/log-linear opinion pooling (`0.55 / 0.45`) an
 │   ├── evaluation.py               # 36-state Viterbi decoders, segmentation metrics & statistics
 │   └── pipelines.py                # Ablation suite, streaming benchmark, CV check & export
 ├── qd_hybnet_experiment.ipynb      # Main end-to-end experiment runner notebook
+├── qd_hybnet_aqm_causal_benchmark.ipynb # Causal online & trace-driven closed-loop AQM notebook
 ├── experiment_tools.py             # Dependency-free evaluation utilities
 ├── audit_artifacts.py              # CLI integrity verification for dataset ZIPs and predictions
+├── test_aqm.py                     # Standard-library unit tests for causal schedules & AQM simulation
 ├── test_experiment_tools.py        # Standard-library unit tests
 └── results/                        # Audited CSV benchmark tables and JSON summaries
     ├── artifact_audit.json
@@ -63,9 +68,9 @@ Outputs are fused via mixed linear/log-linear opinion pooling (`0.55 / 0.45`) an
 
 1. Run unit tests (no external dependencies required):
    ```bash
-   python -m unittest -v test_experiment_tools.py
+   python -m unittest -v test_experiment_tools.py test_aqm.py
    ```
-2. Install training dependencies to execute `qd_hybnet_experiment.ipynb`:
+2. Install training dependencies to execute `qd_hybnet_experiment.ipynb` (paper benchmarks) or `qd_hybnet_aqm_causal_benchmark.ipynb` (strictly causal online + closed-loop AQM tests):
    ```bash
    pip install -r requirements.txt
    ```

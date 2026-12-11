@@ -10,8 +10,12 @@ This repository provides the modular `qd_hybnet/` Python package, end-to-end orc
 The core post-processing, segmentation metric, bootstrap confidence interval, and Holm-Bonferroni helpers in `experiment_tools.py` depend only on the Python standard library (SciPy is only imported when calling `paired_wilcoxon`). Run the unit test suite with:
 
 ```bash
-python -m unittest -v test_experiment_tools.py
+python -m unittest -v test_experiment_tools.py test_aqm.py
 ```
+
+### Causal Streaming & Trace-Driven AQM Simulation (`qd_hybnet_aqm_causal_benchmark.ipynb`)
+
+To evaluate strictly online causality (`causal_mode=True`, left-padded convolutions, cumulative SE attention, unidirectional RNNs, causal self-attention masks, and `Fixed-Lag Streaming Viterbi`) and trace-driven closed-loop Active Queue Management (`Drop-Tail`, `Static RED`, and `Regime-Aware Adaptive RED` across all models), execute `qd_hybnet_aqm_causal_benchmark.ipynb`. Note that closed-loop AQM results represent trace-driven queue simulation driven by recorded `portPktIn` arrivals and inferred congested `portPktOut` capacities rather than live packet-level ns-3 actuation.
 
 ## 2. Dataset Archive & Prediction Integrity Audit
 
