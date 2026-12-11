@@ -37,20 +37,25 @@ Outputs are fused via mixed linear/log-linear opinion pooling (`0.55 / 0.45`) an
 ├── requirements.txt
 ├── qd_hybnet/                       # Clean modular research codebase
 │   ├── __init__.py
-│   ├── aqm_core.py                 # Dependency-free discrete-time queue & adaptive RED/AQM simulator
+│   ├── aqm_core.py                 # Dependency-free discrete-time queue & adaptive/gated RED simulator
 │   ├── aqm_pipeline.py             # Causal streaming evaluation & trace-driven AQM benchmark suite
 │   ├── causal_models.py            # Strictly causal 1D Conv/RNN/Attention variants of Arch A–D & baselines
+│   ├── cdas_model.py               # Single-backbone CDAS dilated-TCN + uni-GRU & temperature scaling
+│   ├── cdas_pipeline.py            # Optuna TPE, 5-seed CDAS eval, AQM gating & Zindi export pipeline
+│   ├── hsmm_core.py                # Train-only MLE HSMM prior estimation & fixed-lag online decoding
 │   ├── data.py                     # Configuration, seeding, ingestion, structural audit & splits
 │   ├── features.py                 # 18-Ch, 24-Ch SHAP, 64D tabular & 116D Q100 feature engines
 │   ├── models.py                   # Baseline architectures and Arch A–D backbones
 │   ├── training.py                 # Training loops, SWA, TTA, and inference helpers
 │   ├── evaluation.py               # 36-state Viterbi decoders, segmentation metrics & statistics
 │   └── pipelines.py                # Ablation suite, streaming benchmark, CV check & export
+├── cdas_unified_causal_aqm.ipynb   # Single-backbone CDAS + MLE-HSMM + confidence-gated AQM notebook
 ├── qd_hybnet_experiment.ipynb      # Main end-to-end experiment runner notebook
-├── qd_hybnet_aqm_causal_benchmark.ipynb # Causal online & trace-driven closed-loop AQM notebook
+├── qd_hybnet_aqm_causal_benchmark.ipynb # Multi-model causal online & closed-loop AQM notebook
 ├── experiment_tools.py             # Dependency-free evaluation utilities
 ├── audit_artifacts.py              # CLI integrity verification for dataset ZIPs and predictions
 ├── test_aqm.py                     # Standard-library unit tests for causal schedules & AQM simulation
+├── test_cdas.py                    # Standard-library unit tests for MLE-HSMM priors & confidence gate
 ├── test_experiment_tools.py        # Standard-library unit tests
 └── results/                        # Audited CSV benchmark tables and JSON summaries
     ├── artifact_audit.json
@@ -68,7 +73,7 @@ Outputs are fused via mixed linear/log-linear opinion pooling (`0.55 / 0.45`) an
 
 1. Run unit tests (no external dependencies required):
    ```bash
-   python -m unittest -v test_experiment_tools.py test_aqm.py
+   python -m unittest -v test_experiment_tools.py test_aqm.py test_cdas.py
    ```
 2. Install training dependencies to execute `qd_hybnet_experiment.ipynb` (paper benchmarks) or `qd_hybnet_aqm_causal_benchmark.ipynb` (strictly causal online + closed-loop AQM tests):
    ```bash
