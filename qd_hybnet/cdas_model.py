@@ -9,6 +9,7 @@ import torch.nn.functional as F
 
 from .causal_models import (
     CausalConv1d,
+    CausalDilatedWaveBlock,
     CausalMultiScaleSEResBlock1D,
     CausalSEBlock1D,
     run_rnn_contiguous,
@@ -85,6 +86,51 @@ class CDASBackbone(nn.Module):
         gru_out, _ = run_rnn_contiguous(self.gru, ctx_t)
         feat = self.post_norm(ctx_t + gru_out).transpose(1, 2)
         feat = self.drop(feat)
+        return self.scenario_head(feat), self.regime_head(feat)
+
+
+class CDAS_TCN_DualHead(nn.Module):
+    """Fast pure-convolutional strictly causal WaveNet-TCN + SE dual-head segmenter.
+
+    Replaces serial GRU bottlenecks with skip-aggregated causal dilated convolutions
+    (expansive receptive field across dilations 1..2^(n_blocks-1)) for ~1 ms/1k inference.
+    """
+
+    def __init__(
+        self,
+        in_channels=18,
+        num_scenarios=12,
+        num_regimes=3,
+        base_c=96,
+        n_blocks=7,
+        dropout=0.10,
+    ):
+        super().__init__()
+        self.stem = CausalConv1d(in_channels, base_c, kernel_size=3, dilation=1)
+        self.stem_bn = nn.BatchNorm1d(base_c)
+        self.blocks = nn.ModuleList(
+            [
+                CausalDilatedWaveBlock(base_c, base_c, dilation=2**idx, k=5)
+                for idx in range(n_blocks)
+            ]
+        )
+        self.post_se = CausalSEBlock1D(base_c)
+        self.post_proj = nn.Sequential(
+            CausalConv1d(base_c, base_c, kernel_size=3, dilation=1),
+            nn.BatchNorm1d(base_c),
+            nn.SiLU(inplace=True),
+            nn.Dropout(dropout) if dropout > 0 else nn.Identity(),
+        )
+        self.scenario_head = nn.Conv1d(base_c, num_scenarios, kernel_size=1)
+        self.regime_head = nn.Conv1d(base_c, num_regimes, kernel_size=1)
+
+    def forward(self, x):
+        h = F.silu(self.stem_bn(self.stem(x)))
+        skip_sum = h
+        for block in self.blocks:
+            h = block(h)
+            skip_sum = skip_sum + h
+        feat = self.post_proj(self.post_se(skip_sum / (len(self.blocks) + 1)))
         return self.scenario_head(feat), self.regime_head(feat)
 
 

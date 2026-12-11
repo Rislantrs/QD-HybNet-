@@ -13,6 +13,7 @@ import optuna
 import pandas as pd
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 import torch.optim as optim
 from sklearn.metrics import accuracy_score, f1_score
 from torch.utils.data import DataLoader
@@ -24,6 +25,7 @@ from .aqm_core import (
 )
 from .causal_models import CausalWaveNetTCN
 from .cdas_model import (
+    CDAS_TCN_DualHead,
     CDASBackbone,
     DualHeadTemperatureScaler,
     compute_ece_and_nll,
@@ -41,6 +43,7 @@ from .hsmm_core import (
     estimate_hsmm_priors_from_labels,
     expand_frames_to_steps,
 )
+from .models import MS_SE_WaveUNet_BiGRU
 from .streaming_decoders import apply_causal_decoder, tune_causal_decoders_on_val
 from .training import average_state_dicts
 
@@ -481,6 +484,391 @@ def run_phase_shift_robustness_cdas(last_bundle, priors, test_file_dfs):
     return pd.DataFrame(rows)
 
 
+def _annotate_non_overlapping(ax, items, all_pts, fontsize=7.5):
+    """Place scatter annotations greedily without overlapping previously placed boxes."""
+    x0, x1 = ax.get_xlim()
+    y0, y1 = ax.get_ylim()
+    xr = max(1e-9, x1 - x0)
+    yr = max(1e-9, y1 - y0)
+    norm_pts = [((px - x0) / xr, (py - y0) / yr) for px, py in all_pts]
+
+    placed = []
+    # Spiral offsets in normalized (dx, dy) units
+    candidates = [
+        (0.025, 0.045), (-0.18, 0.055), (0.025, -0.075), (-0.18, -0.085),
+        (0.05, 0.11), (-0.24, 0.11), (0.05, -0.14), (-0.24, -0.14),
+        (0.09, 0.17), (-0.28, 0.17), (0.09, -0.20), (-0.28, -0.20),
+        (0.14, 0.24), (-0.32, 0.24), (0.14, 0.0), (-0.34, 0.0),
+    ]
+
+    for xv, yv, label in items:
+        nx, ny = (xv - x0) / xr, (yv - y0) / yr
+        bw = min(0.36, 0.0085 * len(label) + 0.03)
+        bh = 0.052
+        best_pos = (nx + candidates[0][0], ny + candidates[0][1])
+        best_penalty = float("inf")
+
+        for dx, dy in candidates:
+            tx = max(0.02, min(0.98 - bw, nx + dx))
+            ty = max(0.04, min(0.93 - bh, ny + dy))
+            pen = abs(dx) + abs(dy)
+            # Penalize overlap with previously placed label boxes
+            for bx0, by0, bx1, by1 in placed:
+                ox = max(0.0, min(tx + bw, bx1) - max(tx, bx0))
+                oy = max(0.0, min(ty + bh, by1) - max(ty, by0))
+                if ox > 0 and oy > 0:
+                    pen += 20.0 + 100.0 * ox * oy
+            # Penalize covering data markers
+            for px, py in norm_pts:
+                if tx - 0.015 <= px <= tx + bw + 0.015 and ty - 0.02 <= py <= ty + bh + 0.02:
+                    pen += 3.0
+            if pen < best_penalty:
+                best_penalty = pen
+                best_pos = (tx, ty)
+                if pen < 1.0:
+                    break
+
+        tx, ty = best_pos
+        placed.append((tx, ty, tx + bw, ty + bh))
+        data_x = x0 + tx * xr
+        data_y = y0 + (ty + 0.015) * yr
+        ax.annotate(
+            label,
+            (xv, yv),
+            xytext=(data_x, data_y),
+            textcoords="data",
+            fontsize=fontsize,
+            bbox={"boxstyle": "round,pad=0.16", "fc": "white", "ec": "gray", "alpha": 0.85, "lw": 0.4},
+            arrowprops={"arrowstyle": "-", "color": "gray", "alpha": 0.55, "lw": 0.7},
+        )
+
+
+def train_noncausal_teacher(
+    train_tensors,
+    val_tensors,
+    val_file_dfs,
+    global_scaler,
+    device,
+    seed=42,
+    epochs=16,
+    seq_len=4096,
+    stride=1536,
+    n_core_ch=18,
+):
+    """Train MS_SE_WaveUNet_BiGRU non-causal teacher strictly on TRAIN_FILES (18-Ch)."""
+    seed_everything(seed)
+    train_18 = [(x[:n_core_ch], y) for x, y in train_tensors]
+    val_18 = [(x[:n_core_ch], y) for x, y in val_tensors]
+    tr_loader = DataLoader(CachedSegmentDataset(train_18, seq_len=seq_len, stride=stride, n_channels=n_core_ch, channels_first=True), batch_size=16, shuffle=True)
+    va_loader = DataLoader(CachedSegmentDataset(val_18, seq_len=seq_len, stride=2048, n_channels=n_core_ch, channels_first=True), batch_size=16, shuffle=False)
+
+    teacher = MS_SE_WaveUNet_BiGRU(in_channels=n_core_ch, num_classes=12, base_c=48).to(device)
+    crit_tr = nn.CrossEntropyLoss(label_smoothing=0.03)
+    crit_va = nn.CrossEntropyLoss()
+    opt = optim.AdamW(teacher.parameters(), lr=1.8e-3, weight_decay=1e-4)
+    sched = optim.lr_scheduler.CosineAnnealingLR(opt, T_max=epochs, eta_min=1e-5)
+
+    top3 = []
+    measure_gpu_sync()
+    t0 = time.perf_counter()
+    for _ in range(epochs):
+        teacher.train()
+        for bx, by in tr_loader:
+            bx, by = bx.to(device), by.to(device)
+            opt.zero_grad()
+            loss = crit_tr(teacher(bx), by)
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(teacher.parameters(), 1.0)
+            opt.step()
+        sched.step()
+
+        teacher.eval()
+        vls = []
+        with torch.no_grad():
+            for bx, by in va_loader:
+                vls.append(crit_va(teacher(bx.to(device)), by.to(device)).item())
+        mean_vl = float(np.mean(vls))
+        if len(top3) < 3 or mean_vl < top3[-1][0]:
+            top3.append((mean_vl, {k: v.detach().cpu().clone() for k, v in teacher.state_dict().items()}))
+            top3.sort(key=lambda x: x[0])
+            top3 = top3[:3]
+
+    if top3:
+        avg_sd = average_state_dicts([sd for _, sd in top3])
+        teacher.load_state_dict({k: v.to(device) for k, v in avg_sd.items()})
+    measure_gpu_sync()
+    tr_t = time.perf_counter() - t0
+
+    teacher.eval()
+    for p in teacher.parameters():
+        p.requires_grad_(False)
+
+    val_preds, val_ys = [], []
+    with torch.no_grad():
+        for _, df_v in val_file_dfs:
+            # Pad trace multiple of 16 for 4-stage UNet pooling
+            x_v = global_scaler.transform(df_v[CORE_18_CHANNELS].fillna(0).values).T[:n_core_ch].astype(np.float32)
+            n_v = x_v.shape[1]
+            pad_v = (16 - (n_v % 16)) % 16
+            if pad_v > 0:
+                x_v = np.pad(x_v, ((0, 0), (0, pad_v)), mode="edge")
+            bx = torch.tensor(x_v, dtype=torch.float32, device=device).unsqueeze(0)
+            logits = teacher(bx)[:, :, :n_v]
+            val_preds.append(logits[0].argmax(dim=0).cpu().numpy())
+            val_ys.append(df_v["label"].values.astype(np.int64))
+    vp, vy = np.concatenate(val_preds), np.concatenate(val_ys)
+    val_acc = accuracy_score(vy, vp) * 100.0
+    val_reg = accuracy_score(vy // 4, vp // 4) * 100.0
+    print(f"Non-Causal Teacher Ready (Train-Only Weights) -> Time: {tr_t:.1f}s | Val Acc: {val_acc:.2f}% | Val 3-Reg: {val_reg:.2f}%")
+    return teacher, tr_t, val_acc
+
+
+def _train_cdas_tcn_student_core(
+    train_tensors,
+    val_tensors,
+    params,
+    device,
+    teacher_model=None,
+    seed=42,
+    epochs=26,
+    seq_len=4096,
+    stride=1536,
+    n_core_ch=18,
+):
+    """Train pure-convolutional CDAS_TCN_DualHead student with optional offline teacher KD."""
+    seed_everything(seed)
+    train_18 = [(x[:n_core_ch], y) for x, y in train_tensors]
+    val_18 = [(x[:n_core_ch], y) for x, y in val_tensors]
+    tr_loader = DataLoader(CachedSegmentDataset(train_18, seq_len=seq_len, stride=stride, n_channels=n_core_ch, channels_first=True), batch_size=24, shuffle=True)
+    va_loader = DataLoader(CachedSegmentDataset(val_18, seq_len=seq_len, stride=2048, n_channels=n_core_ch, channels_first=True), batch_size=24, shuffle=False)
+
+    model = CDAS_TCN_DualHead(
+        in_channels=n_core_ch,
+        num_scenarios=12,
+        num_regimes=3,
+        base_c=int(params["base_c"]),
+        n_blocks=int(params["n_blocks"]),
+        dropout=float(params["dropout"]),
+    ).to(device)
+
+    crit_s = nn.CrossEntropyLoss(label_smoothing=0.03)
+    crit_r = nn.CrossEntropyLoss(label_smoothing=0.02)
+    crit_val = nn.CrossEntropyLoss()
+    opt = optim.AdamW(model.parameters(), lr=float(params["lr"]), weight_decay=1.5e-4)
+    sched = optim.lr_scheduler.CosineAnnealingLR(opt, T_max=epochs, eta_min=1e-5)
+
+    lam_reg = float(params["lambda_regime"])
+    alpha_kd = float(params.get("alpha_kd", 0.0)) if teacher_model is not None else 0.0
+    kd_temp = max(1.0, float(params.get("kd_temp", 2.0)))
+
+    top3 = []
+    measure_gpu_sync()
+    t0 = time.perf_counter()
+    for _ in range(epochs):
+        model.train()
+        for bx, by in tr_loader:
+            bx, by = bx.to(device), by.to(device)
+            opt.zero_grad()
+            ls, lr_out = model(bx)
+            ce_scen = crit_s(ls, by)
+            ce_reg = crit_r(lr_out, by // 4)
+            if alpha_kd > 0.0 and teacher_model is not None:
+                with torch.no_grad():
+                    t_logits = teacher_model(bx)
+                # Per-step mean KL across classes so gradient magnitude matches CrossEntropy
+                kd_loss = F.kl_div(
+                    F.log_softmax(ls / kd_temp, dim=1),
+                    F.softmax(t_logits / kd_temp, dim=1),
+                    reduction="none",
+                ).sum(dim=1).mean() * (kd_temp ** 2)
+                loss = (1.0 - alpha_kd) * ce_scen + alpha_kd * kd_loss + lam_reg * ce_reg
+            else:
+                loss = ce_scen + lam_reg * ce_reg
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+            opt.step()
+        sched.step()
+
+        model.eval()
+        val_losses = []
+        with torch.no_grad():
+            for bx, by in va_loader:
+                bx, by = bx.to(device), by.to(device)
+                ls, lr_out = model(bx)
+                vl = crit_val(ls, by) + lam_reg * crit_val(lr_out, by // 4)
+                val_losses.append(vl.item())
+        mean_vl = float(np.mean(val_losses))
+        if len(top3) < 3 or mean_vl < top3[-1][0]:
+            top3.append((mean_vl, {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}))
+            top3.sort(key=lambda x: x[0])
+            top3 = top3[:3]
+
+    if top3:
+        avg_sd = average_state_dicts([sd for _, sd in top3])
+        model.load_state_dict({k: v.to(device) for k, v in avg_sd.items()})
+    measure_gpu_sync()
+    return model, time.perf_counter() - t0
+
+
+def tune_cdas_tcn_with_optuna(
+    train_tensors,
+    val_tensors,
+    val_file_dfs,
+    global_scaler,
+    device,
+    teacher_model=None,
+    n_trials=8,
+    tune_epochs=10,
+    seed=42,
+):
+    """Optuna TPE tuning for pure-TCN CDAS_TCN_DualHead + optional KD weight on Val only."""
+    print(f"=== OPTUNA TPE TUNING: CDAS_TCN_DualHead ({n_trials} Trials, {tune_epochs} Epochs, Val-Only) ===")
+
+    def objective(trial):
+        params = {
+            "base_c": trial.suggest_categorical("base_c", [64, 96, 128]),
+            "n_blocks": trial.suggest_categorical("n_blocks", [6, 7]),
+            "dropout": trial.suggest_float("dropout", 0.05, 0.20),
+            "lr": trial.suggest_float("lr", 1e-3, 3.2e-3, log=True),
+            "lambda_regime": trial.suggest_float("lambda_regime", 0.25, 0.65),
+            "alpha_kd": trial.suggest_float("alpha_kd", 0.0, 0.55) if teacher_model is not None else 0.0,
+            "kd_temp": trial.suggest_float("kd_temp", 1.5, 3.0) if teacher_model is not None else 2.0,
+        }
+        mdl, _ = _train_cdas_tcn_student_core(
+            train_tensors, val_tensors, params, device,
+            teacher_model=teacher_model, seed=seed, epochs=tune_epochs
+        )
+        y_true_v, y_pred_s, y_pred_r = [], [], []
+        for _, df_v in val_file_dfs:
+            ls, lr_out, _ = infer_cdas_full_trace(mdl, df_v, global_scaler, device)
+            y_true_v.append(df_v["label"].values.astype(np.int64))
+            y_pred_s.append(np.argmax(ls, axis=1))
+            y_pred_r.append(np.argmax(lr_out, axis=1))
+        yt, ys, yr = np.concatenate(y_true_v), np.concatenate(y_pred_s), np.concatenate(y_pred_r)
+        macro_f1 = f1_score(yt, ys, average="macro")
+        reg_acc = accuracy_score(yt // 4, yr)
+        del mdl
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+        return float(macro_f1 + 0.35 * reg_acc)
+
+    study = optuna.create_study(direction="maximize", sampler=optuna.samplers.TPESampler(seed=seed))
+    study.optimize(objective, n_trials=n_trials, show_progress_bar=False)
+    print(f"Best Val Score: {study.best_value:.4f} | Best Params: {study.best_params}")
+    return study.best_params, study
+
+
+def run_cdas_v2_5seed_experiment(
+    train_tensors,
+    val_tensors,
+    val_file_dfs,
+    test_file_dfs,
+    priors,
+    best_params,
+    global_scaler,
+    device,
+    teacher_model=None,
+    seeds=(42, 101, 202, 303, 404),
+    epochs=26,
+    artifacts_dir="./reproducibility_artifacts_cdas_v2",
+):
+    """Run multi-seed evaluation for distilled pure-TCN CDAS_TCN_DualHead (~1 ms/1k)."""
+    os.makedirs(artifacts_dir, exist_ok=True)
+    y_test_list = [df_f["label"].values.astype(np.int64) for _, df_f in test_file_dfs]
+    file_lens = [len(y) for y in y_test_list]
+    unified_y = np.concatenate(y_test_list)
+    q_est = priors["Q_est"]
+
+    seed_rows = []
+    last_bundle = None
+    for seed_idx, s_val in enumerate(seeds):
+        if last_bundle is not None and seed_idx < len(seeds):
+            last_bundle["model"] = None
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+        mdl, tr_t = _train_cdas_tcn_student_core(
+            train_tensors, val_tensors, best_params, device,
+            teacher_model=teacher_model, seed=s_val, epochs=epochs
+        )
+        val_ls, val_lr, val_y = [], [], []
+        for _, df_v in val_file_dfs:
+            ls_v, lr_v, _ = infer_cdas_full_trace(mdl, df_v, global_scaler, device)
+            val_ls.append(ls_v)
+            val_lr.append(lr_v)
+            val_y.append(df_v["label"].values.astype(np.int64))
+        t_scaler = DualHeadTemperatureScaler().fit(np.vstack(val_ls), np.vstack(val_lr), np.concatenate(val_y))
+        val_scen_probs = [t_scaler.apply_softmax(lv, t_scaler.t_scen) for lv in val_ls]
+        val_reg_probs = [t_scaler.apply_softmax(lr_v, t_scaler.t_reg) for lr_v in val_lr]
+        tau_conf = calibrate_aqm_confidence_gate(val_file_dfs, val_reg_probs)
+
+        test_ls, test_lr, inf_t = [], [], 0.0
+        for _, df_t in test_file_dfs:
+            ls_t, lr_t, dt = infer_cdas_full_trace(mdl, df_t, global_scaler, device)
+            test_ls.append(ls_t)
+            test_lr.append(lr_t)
+            inf_t += dt
+
+        scen_probs = [t_scaler.apply_softmax(ls_t, t_scaler.t_scen) for ls_t in test_ls]
+        reg_probs = [t_scaler.apply_softmax(lr_t, t_scaler.t_reg) for lr_t in test_lr]
+        raw_step_all = np.concatenate([np.argmax(sp, axis=1) for sp in scen_probs])
+        preds_l0 = decode_cdas_predictions_with_mode(scen_probs, priors, file_lens, lookahead_lag=0)
+        preds_gf = decode_cdas_predictions_with_mode(scen_probs, priors, file_lens, grid_stride=20, lookahead_lag=0)
+        preds_off = decode_cdas_predictions_with_mode(scen_probs, priors, file_lens, lookahead_lag=None)
+
+        p_l0_all = np.concatenate(preds_l0)
+        p_gf_all = np.concatenate(preds_gf)
+        p_off_all = np.concatenate(preds_off)
+        r_step_all = np.concatenate([np.argmax(rp, axis=1) for rp in reg_probs])
+        cal_scen = compute_ece_and_nll(np.vstack(scen_probs), unified_y)
+        cal_reg = compute_ece_and_nll(np.vstack(reg_probs), unified_y // 4)
+        seg_l0 = compute_segmentation_metrics(unified_y, p_l0_all, Q=q_est)
+
+        row = {
+            "seed": s_val,
+            "t_scen": round(t_scaler.t_scen, 3),
+            "t_reg": round(t_scaler.t_reg, 3),
+            "tau_conf": round(tau_conf, 2),
+            "step_raw_acc": round(accuracy_score(unified_y, raw_step_all) * 100, 2),
+            "step_raw_f1": round(f1_score(unified_y, raw_step_all, average="macro") * 100, 2),
+            "gridfree_q20_acc": round(accuracy_score(unified_y, p_gf_all) * 100, 2),
+            "causal_l0_acc": round(accuracy_score(unified_y, p_l0_all) * 100, 2),
+            "offline_hsmm_acc": round(accuracy_score(unified_y, p_off_all) * 100, 2),
+            "regime3_step_acc": round(accuracy_score(unified_y // 4, r_step_all) * 100, 2),
+            "causal_seg_f1": seg_l0["Segment F1 (%)"],
+            "ece_scen": cal_scen["ece"],
+            "ece_reg": cal_reg["ece"],
+            "train_time_s": round(tr_t, 1),
+            "infer_ms_1k": round((inf_t * 1000.0) / (len(unified_y) / 1000.0), 3),
+        }
+        seed_rows.append(row)
+        print(
+            f"[Seed {s_val}] Raw={row['step_raw_acc']:.2f}% | Q20={row['gridfree_q20_acc']:.2f}% | "
+            f"Off={row['offline_hsmm_acc']:.2f}% | 3-Reg={row['regime3_step_acc']:.2f}% | "
+            f"Lat={row['infer_ms_1k']:.3f} ms/1k"
+        )
+        last_bundle = {
+            "model": mdl,
+            "temp_scaler": t_scaler,
+            "tau_conf": tau_conf,
+            "train_time_s": tr_t,
+            "infer_time_s": inf_t,
+            "val_scen_probs": val_scen_probs,
+            "val_reg_probs": val_reg_probs,
+            "scen_probs": scen_probs,
+            "reg_probs": reg_probs,
+            "preds_l0": preds_l0,
+            "preds_off": preds_off,
+            "preds_gf": preds_gf,
+        }
+
+    df_seeds = pd.DataFrame(seed_rows)
+    df_seeds.to_csv(os.path.join(artifacts_dir, "cdas_v2_5seed_summary.csv"), index=False)
+    print("\n=== V2 PURE-TCN 5-SEED SUMMARY (MEAN +/- STD ON 10 HOLD-OUT FILES) ===")
+    for col in ["step_raw_acc", "gridfree_q20_acc", "causal_l0_acc", "offline_hsmm_acc", "regime3_step_acc", "infer_ms_1k"]:
+        print(f"  {col:18s}: {df_seeds[col].mean():.2f} +/- {df_seeds[col].std():.2f}")
+    return df_seeds, last_bundle
+
+
 def _infer_single_head_full_trace(model, df_single, global_scaler, device, n_core_ch=18):
     """Run strictly causal single-pass full-trace inference returning raw (N, C) logits."""
     model.eval()
@@ -591,6 +979,7 @@ def evaluate_decoder_suite(
     test_file_dfs,
     wavenet_bundle=None,
     artifacts_dir="./reproducibility_artifacts_cdas",
+    backbone_tag="CDAS",
 ):
     """Tune & benchmark diverse causal zero-lookahead decoders across CDAS and optional WaveNet-TCN."""
     os.makedirs(artifacts_dir, exist_ok=True)
@@ -606,7 +995,7 @@ def evaluate_decoder_suite(
     cdas_best_cfg, cdas_val_rep = tune_causal_decoders_on_val(
         last_bundle["val_scen_probs"], val_labels, train_priors=priors
     )
-    val_tuning_summary["CDAS"] = cdas_val_rep
+    val_tuning_summary[backbone_tag] = cdas_val_rep
 
     rows = []
     preds_by_mode = {}
@@ -662,9 +1051,9 @@ def evaluate_decoder_suite(
             last_bundle["scen_probs"], d_key, cdas_best_cfg.get(d_key), train_priors=priors
         )
         post_dt = time.perf_counter() - t0
-        _record_variant("CDAS", d_title, m_tag, True, p_l, cdas_inf_s, post_dt, step_probs_for_aqm=sm_p, use_labels_for_aqm=use_lbl_aqm)
+        _record_variant(backbone_tag, d_title, m_tag, True, p_l, cdas_inf_s, post_dt, step_probs_for_aqm=sm_p, use_labels_for_aqm=use_lbl_aqm)
 
-    # HSMM causal & offline reference variants on CDAS
+    # HSMM causal & offline reference variants
     for d_title, m_tag, is_c, g_stride, lag_v in [
         ("Grid-Free Online HSMM (Q=20, lag=0)", "Frame-Causal (Q=20, lag=0)", True, 20, 0),
         (f"Causal Online HSMM (Q={q_est}, lag=0)", f"Frame-Causal (Q={q_est}, lag=0)", True, None, 0),
@@ -676,7 +1065,7 @@ def evaluate_decoder_suite(
             last_bundle["scen_probs"], priors, file_lens, grid_stride=g_stride, lookahead_lag=lag_v
         )
         post_dt = time.perf_counter() - t0
-        _record_variant("CDAS", d_title, m_tag, is_c, p_h, cdas_inf_s, post_dt, use_labels_for_aqm=True)
+        _record_variant(backbone_tag, d_title, m_tag, is_c, p_h, cdas_inf_s, post_dt, use_labels_for_aqm=True)
 
     # Optional CausalWaveNetTCN head-to-head comparison
     if wavenet_bundle is not None:
@@ -722,22 +1111,30 @@ def evaluate_decoder_suite(
     print(f"  Highest Continuity    : {best_seg_row['Backbone']} + {best_seg_row['Decoder / Smoother']} (SegF1={best_seg_row['Segment F1 (%)']:.2f}%, Delay={best_seg_row['Mean Delay (steps)']:.1f})")
     print(f"  Best Pareto Balanced  : {best_bal_name} (Bal={best_bal_row['Balanced Score']:.2f}, Acc={best_bal_row['Accuracy (%)']:.2f}%, SegF1={best_bal_row['Segment F1 (%)']:.2f}%, Delay={best_bal_row['Mean Delay (steps)']:.1f})")
 
-    # Plot 2-panel Pareto frontier across all evaluated modes
-    fig, axes = plt.subplots(1, 2, figsize=(14.5, 5.5))
+    # Plot 2-panel Pareto frontier across all evaluated modes with collision-free labels
+    fig, axes = plt.subplots(1, 2, figsize=(15.0, 5.8))
     for ax_idx, (x_col, x_lbl, title_sfx) in enumerate([
         ("Segment F1 (%)", "Segment-Level F1 (IoU >= 0.5, %) [Higher = Better]", "(a) Classification Accuracy vs. Continuity"),
         ("Mean Delay (steps)", "Mean Transition Detection Delay (steps) [Lower = Faster]", "(b) Accuracy vs. Reaction Speed"),
     ]):
         ax = axes[ax_idx]
-        for idx_r, r in df_suite.iterrows():
+        all_pts, ann_items = [], []
+        for _, r in df_suite.iterrows():
             c = "crimson" if not r["Strictly Causal"] else ("teal" if r["Backbone"] == "WaveNet-TCN" else "navy")
             mk = "X" if not r["Strictly Causal"] else ("^" if r["Backbone"] == "WaveNet-TCN" else "o")
             xv = r[x_col]
             yv = r["Accuracy (%)"]
             ax.scatter(xv, yv, color=c, marker=mk, s=95, alpha=0.88)
+            all_pts.append((xv, yv))
             short = f"{r['Backbone']}: {r['Decoder / Smoother'].split(' (')[0]}"
-            dy = 7 if idx_r % 2 == 0 else -11
-            ax.annotate(short, (xv, yv), xytext=(5, dy), textcoords="offset points", fontsize=7.2, alpha=0.9)
+            ann_items.append((xv, yv, short))
+        xs_all = [p[0] for p in all_pts]
+        ys_all = [p[1] for p in all_pts]
+        pad_x = max(2.0, 0.12 * (max(xs_all) - min(xs_all)))
+        pad_y = max(1.0, 0.14 * (max(ys_all) - min(ys_all)))
+        ax.set_xlim(min(xs_all) - pad_x, max(xs_all) + pad_x)
+        ax.set_ylim(min(ys_all) - pad_y, max(ys_all) + pad_y)
+        _annotate_non_overlapping(ax, ann_items, all_pts, fontsize=7.0)
         ax.set_xlabel(x_lbl)
         ax.set_ylabel("Top-1 Accuracy (%)")
         ax.set_title(title_sfx)
@@ -851,17 +1248,14 @@ def run_cdas_aqm_suite(
     df_aqm = pd.DataFrame(aqm_rows)
     df_aqm.to_csv(os.path.join(artifacts_dir, "cdas_aqm_benchmark.csv"), index=False)
 
-    fig, axes = plt.subplots(1, 2, figsize=(14, 5.5))
+    fig, axes = plt.subplots(1, 2, figsize=(14.5, 5.8))
     key_tags = (
         "0a. Drop-Tail",
         "0b. Static RED",
         "1a. CDAS Direct",
-        "1b. CDAS Conf-Gated",
         "2a. CDAS HSMM AQM (L=0",
-        "2a. CDAS HSMM AQM (L=2",
         "Adaptive Hysteresis",
         "BOCPD Segment",
-        "WaveNet-TCN + Step-Raw",
         "Z. Oracle",
     )
     for ax_idx, (x_col, x_scale, x_lbl, title_sfx) in enumerate([
@@ -869,7 +1263,7 @@ def run_cdas_aqm_suite(
         ("early_aqm_drop_pct", 1.0, "Early AQM Marking/Drop Rate (%)", "(b) Delay vs. Early Drop Trade-Off"),
     ]):
         ax = axes[ax_idx]
-        ann_cnt = 0
+        all_pts, ann_items, seen_ann = [], [], set()
         for _, r in df_aqm.iterrows():
             name = r["Controller"]
             c = "red" if "Drop-Tail" in name else (
@@ -887,19 +1281,23 @@ def run_cdas_aqm_suite(
             xv = r[x_col] / x_scale
             yv = r["mean_queue"] / 1000.0
             ax.scatter(xv, yv, color=c, marker=mk, s=130 if mk == "*" else 80, alpha=0.88)
-            if any(name.startswith(t) or t in name for t in key_tags):
-                dy = 9 if ann_cnt % 2 == 0 else -13
-                dx = -70 if ("Drop-Tail" in name or "L=2" in name) else 7
-                ax.annotate(
-                    name.replace("3. ", ""), (xv, yv), xytext=(dx, dy), textcoords="offset points",
-                    fontsize=7.2, arrowprops={"arrowstyle": "-", "alpha": 0.4, "lw": 0.7}
-                )
-                ann_cnt += 1
+            all_pts.append((xv, yv))
+            matched_tag = next((t for t in key_tags if (name.startswith(t) or t in name)), None)
+            if matched_tag and matched_tag not in seen_ann:
+                seen_ann.add(matched_tag)
+                ann_items.append((xv, yv, name.replace("3. ", "")))
+        xs_all = [p[0] for p in all_pts]
+        ys_all = [p[1] for p in all_pts]
+        pad_x = max(0.0004, 0.14 * (max(xs_all) - min(xs_all)))
+        pad_y = max(1.0, 0.14 * (max(ys_all) - min(ys_all)))
+        ax.set_xlim(min(xs_all) - pad_x, max(xs_all) + pad_x)
+        ax.set_ylim(min(ys_all) - pad_y, max(ys_all) + pad_y)
+        _annotate_non_overlapping(ax, ann_items, all_pts, fontsize=7.4)
         ax.set_xlabel(x_lbl)
         ax.set_ylabel("Mean Router Queue Length (k packets)")
         ax.set_title(title_sfx)
         ax.grid(True, alpha=0.3)
-    fig.suptitle("CDAS Closed-Loop AQM Performance Across Causal Decoders & Backbones", fontsize=12)
+    fig.suptitle("CDAS Closed-Loop AQM Performance Across Causal Decoders", fontsize=12)
     plt.tight_layout()
     plt.savefig(os.path.join(artifacts_dir, "fig_cdas_aqm_tradeoff.png"), dpi=300)
     plt.show()

@@ -601,19 +601,19 @@ def tune_causal_decoders_on_val(
     base_h = 1.0 / max(100.0, base_mean_run)
 
     grids: dict[str, list[dict]] = {
-        "ema": [{"alpha": a} for a in (0.03, 0.06, 0.12, 0.25)],
+        "ema": [{"alpha": a} for a in (0.015, 0.03, 0.06, 0.12, 0.25)],
         "hysteresis": [
-            {"margin": m, "k_consec": k, "fast_conf": 0.88, "fast_k": max(1, k // 4)}
-            for m in (0.06, 0.12, 0.20)
-            for k in (6, 12, 24)
+            {"margin": m, "k_consec": k, "fast_conf": 0.88, "fast_k": max(2, k // 5)}
+            for m in (0.12, 0.20, 0.28, 0.36)
+            for k in (12, 24, 36, 48)
         ],
         "sticky_markov": [
-            {"switch_penalty": sp} for sp in (3.0, 6.0, 12.0, 20.0, 35.0)
+            {"switch_penalty": sp} for sp in (10.0, 22.0, 35.0, 55.0, 80.0)
         ],
         "bocpd": [
             {"hazard": base_h * mult, "dirichlet_alpha": da, "max_run": 48}
-            for mult in (0.5, 1.5, 4.0)
-            for da in (0.5, 2.0)
+            for mult in (0.25, 0.5, 1.5)
+            for da in (1.0, 2.0, 4.0)
         ],
     }
 
@@ -641,25 +641,35 @@ def tune_causal_decoders_on_val(
         best_params[key] = best_cfg
         val_report[key] = {"params": best_cfg, **best_stats}
 
-    # Tune hybrid BOCPD + Hysteresis starting from winning BOCPD parameters
+    # Tune hybrid BOCPD + Hysteresis reusing cached BOCPD posteriors on validation traces
     b_cfg = best_params["bocpd"]
+    _, cached_bocpd_probs = apply_causal_decoder(val_probs_list, "bocpd", b_cfg, train_priors=train_priors)
     hyb_grid = [
-        {**b_cfg, "margin": m, "k_consec": k, "fast_conf": 0.85, "fast_k": 2}
-        for m in (0.04, 0.10, 0.18)
-        for k in (4, 8, 16)
+        {"margin": m, "k_consec": k, "fast_conf": 0.85, "fast_k": max(2, k // 6)}
+        for m in (0.08, 0.16, 0.24, 0.32)
+        for k in (8, 16, 28, 36)
     ]
     best_score = -1.0
     best_cfg = {}
     best_stats = {}
-    for cfg in hyb_grid:
-        preds_l, _ = apply_causal_decoder(val_probs_list, "bocpd_hysteresis", cfg, train_priors=train_priors)
+    for h_cfg in hyb_grid:
+        preds_l = [
+            decode_causal_hysteresis(
+                sm_p,
+                margin=h_cfg["margin"],
+                k_consec=h_cfg["k_consec"],
+                fast_conf=h_cfg["fast_conf"],
+                fast_k=h_cfg["fast_k"],
+            )
+            for sm_p in cached_bocpd_probs
+        ]
         p_all = _concat_seq_list(preds_l)
         mf1 = _fast_macro_f1_pct(y_val_all, p_all, num_classes=num_classes)
         sf1 = fast_segment_f1(y_val_all, p_all, iou_thresh=0.5)
         score = w_f1 * mf1 + w_seg * sf1
         if score > best_score:
             best_score = score
-            best_cfg = dict(cfg)
+            best_cfg = {**b_cfg, **h_cfg}
             best_stats = {
                 "val_macro_f1": round(mf1, 2),
                 "val_seg_f1": round(sf1, 2),
