@@ -167,6 +167,9 @@ def tune_cdas_with_optuna(
         yr = np.concatenate(y_pred_r)
         macro_f1 = f1_score(yt, ys, average="macro")
         reg_acc = accuracy_score(yt // 4, yr)
+        del mdl
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
         return float(macro_f1 + 0.35 * reg_acc)
 
     sampler = optuna.samplers.TPESampler(seed=seed)
@@ -316,7 +319,11 @@ def run_cdas_5seed_experiment(
     seed_rows = []
     last_bundle = None
 
-    for s_val in seeds:
+    for seed_idx, s_val in enumerate(seeds):
+        if last_bundle is not None and seed_idx < len(seeds):
+            last_bundle["model"] = None
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
         mdl, tr_t = _train_cdas_core(
             train_tensors, val_tensors, best_params, device, seed=s_val, epochs=epochs
         )
@@ -514,7 +521,10 @@ def run_cdas_aqm_suite(last_bundle, priors, test_file_dfs, artifacts_dir="./repr
             sched_lbl = causal_step_regime_schedule(len(df), step_labels=preds_k[idx])
             res_u.append(simulate_aqm_trace(df["portPktIn"].values, vc, bm, policy="adaptive_regime", causal_schedule=sched_lbl))
             step_sched = causal_step_regime_schedule(len(df), step_regime_probs=reg_probs[idx])
-            gated_sched = [(sp[0], sched_lbl[t][1]) for t, sp in enumerate(step_sched)]
+            gated_sched = [
+                sched_lbl[t] if max(step_sched[t][0]) >= tau_conf else ((1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0), 0.5)
+                for t in range(len(df))
+            ]
             res_g.append(
                 simulate_aqm_trace(df["portPktIn"].values, vc, bm, policy="adaptive_regime", causal_schedule=gated_sched, conf_threshold=tau_conf)
             )

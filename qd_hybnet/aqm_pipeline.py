@@ -157,6 +157,8 @@ def train_and_eval_causal_step_net(
         probs_list.append(pr)
         preds_list.append(pd_cls)
         inf_time += dt
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
     return model, np.concatenate(preds_list), probs_list, tr_time, inf_time
 
 
@@ -307,29 +309,30 @@ def train_causal_arch_c(
 
 def train_causal_arch_d(train_tensors, test_file_dfs, global_scaler, device, config):
     """Train CausalArchD (step-causal 24-Ch multi-dilation SE stack + uni-GRU)."""
+    from torch.utils.data import DataLoader
+    from .features import CachedSegmentDataset
+
     crit_smooth = nn.CrossEntropyLoss(label_smoothing=0.03)
     model = CausalArchD_OmniScale24Ch(in_channels=24, num_classes=config["num_classes"]).to(device)
-    epochs = 36
+    epochs = 24
+    seg_ds = CachedSegmentDataset(train_tensors, seq_len=8192, stride=6144, n_channels=24, channels_first=True)
+    seg_loader = DataLoader(seg_ds, batch_size=8, shuffle=True)
+
     opt = optim.AdamW(model.parameters(), lr=2.2e-3, weight_decay=1.5e-4)
     sched = optim.lr_scheduler.SequentialLR(
         opt,
         [optim.lr_scheduler.LinearLR(opt, 0.2, 1.0, 4), optim.lr_scheduler.CosineAnnealingLR(opt, epochs - 4, 1e-5)],
         [4],
     )
-    trace_indices = list(range(len(train_tensors)))
 
     measure_gpu_sync()
     t0 = time.perf_counter()
     for _ in range(epochs):
         model.train()
-        random.shuffle(trace_indices)
-        for idx in trace_indices:
-            x_m, y_v = train_tensors[idx]
-            shift = random.randint(0, 200)
-            x_aug, y_aug = x_m[:, shift:], y_v[shift:]
+        for bx, by in seg_loader:
+            bx, by = bx.to(device), by.to(device)
             opt.zero_grad()
-            bx = torch.tensor(x_aug, dtype=torch.float32, device=device).unsqueeze(0)
-            loss = crit_smooth(model(bx), torch.tensor(y_aug, dtype=torch.long, device=device).unsqueeze(0))
+            loss = crit_smooth(model(bx), by)
             loss.backward()
             torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
             opt.step()
@@ -343,6 +346,8 @@ def train_causal_arch_d(train_tensors, test_file_dfs, global_scaler, device, con
         row_probs_l.append(pr)
         frame_probs_l.append(pool_row_probs_to_quantum100(pr, Q=config["Q"]))
         inf_time += dt
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
     return {"model": model, "step_probs": row_probs_l, "frame_probs": frame_probs_l, "train_time": tr_time, "infer_time": inf_time}
 
 

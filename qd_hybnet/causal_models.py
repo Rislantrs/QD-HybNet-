@@ -94,6 +94,16 @@ def _causal_attn_mask(seq_len, device):
     return torch.triu(torch.full((seq_len, seq_len), float("-inf"), device=device), 1)
 
 
+def run_rnn_contiguous(rnn, x_seq):
+    """Execute RNN on a contiguous tensor, falling back cleanly if cuDNN rejects long sequences."""
+    x_c = x_seq.contiguous()
+    try:
+        return rnn(x_c)
+    except RuntimeError:
+        with torch.backends.cudnn.flags(enabled=False):
+            return rnn(x_c)
+
+
 class CausalRecurrentSeqClassifier(nn.Module):
     """Unidirectional LSTM or GRU sequence classifier."""
 
@@ -113,7 +123,7 @@ class CausalRecurrentSeqClassifier(nn.Module):
         self.fc = nn.Linear(hidden_dim, num_classes)
 
     def forward(self, x):
-        out, _ = self.rnn(x)
+        out, _ = run_rnn_contiguous(self.rnn, x)
         return self.fc(out)
 
 
@@ -380,7 +390,7 @@ class CausalMS_SE_WaveNet_GRU(nn.Module):
         e2 = self.enc2(e1)
         e3 = self.enc3(e2)
         b_in = self.bottle(e3)
-        b_g, _ = self.gru(b_in.transpose(1, 2))
+        b_g, _ = run_rnn_contiguous(self.gru, b_in.transpose(1, 2))
         b = F.silu(self.norm(b_in + b_g.transpose(1, 2)))
         d2 = self.dec2(torch.cat([b, e2], dim=1))
         d1 = self.dec1(torch.cat([d2, e1], dim=1))
@@ -415,7 +425,7 @@ class CausalArchD_OmniScale24Ch(nn.Module):
         e3 = self.enc3(e2)
         e4 = self.enc4(e3)
         b_in = self.bottle(e4)
-        b_g, _ = self.gru(b_in.transpose(1, 2))
+        b_g, _ = run_rnn_contiguous(self.gru, b_in.transpose(1, 2))
         b = F.silu(self.norm(b_in + b_g.transpose(1, 2)))
         d3 = self.dec3(torch.cat([b, e3], dim=1))
         d2 = self.dec2(torch.cat([d3, e2], dim=1))
@@ -447,13 +457,13 @@ class CausalArchC_Quantum100Net(nn.Module):
         s0 = self.stem(x)
         e1 = self.enc1(s0)
         e2 = self.enc2(e1)
-        b_in = e2.transpose(1, 2)
-        g_out, _ = self.gru(b_in)
+        b_in = e2.transpose(1, 2).contiguous()
+        g_out, _ = run_rnn_contiguous(self.gru, b_in)
         mask = _causal_attn_mask(g_out.shape[1], x.device)
         a_out, _ = self.attn(g_out, g_out, g_out, attn_mask=mask)
         b_out = self.norm_b(b_in + g_out + a_out).transpose(1, 2)
         d1 = self.dec(torch.cat([b_out, e1], dim=1))
-        h_seq, _ = self.head_gru(d1.transpose(1, 2))
+        h_seq, _ = run_rnn_contiguous(self.head_gru, d1.transpose(1, 2))
         return self.head_fc(d1.transpose(1, 2) + h_seq).transpose(1, 2)
 
 
@@ -508,8 +518,8 @@ class _CausalQ100BackboneBase(nn.Module):
             )
         else:
             ctx = self.bottle_conv(e4)
-        b_in = ctx.transpose(1, 2)
-        b_g, _ = self.gru(b_in)
+        b_in = ctx.transpose(1, 2).contiguous()
+        b_g, _ = run_rnn_contiguous(self.gru, b_in)
         mask = _causal_attn_mask(b_g.shape[1], x.device)
         b_a, _ = self.attn(b_g, b_g, b_g, attn_mask=mask)
         feat = self.norm(b_in + b_g + b_a)

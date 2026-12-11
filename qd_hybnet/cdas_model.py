@@ -7,7 +7,12 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from .causal_models import CausalConv1d, CausalMultiScaleSEResBlock1D, CausalSEBlock1D
+from .causal_models import (
+    CausalConv1d,
+    CausalMultiScaleSEResBlock1D,
+    CausalSEBlock1D,
+    run_rnn_contiguous,
+)
 
 
 class CDASBackbone(nn.Module):
@@ -76,8 +81,8 @@ class CDASBackbone(nn.Module):
         pyr = self.pyr_se(self.pyr_bn(self.pyr_proj(pyr_cat)))
         ctx = F.silu(skip_sum + pyr)
 
-        ctx_t = ctx.transpose(1, 2)
-        gru_out, _ = self.gru(ctx_t)
+        ctx_t = ctx.transpose(1, 2).contiguous()
+        gru_out, _ = run_rnn_contiguous(self.gru, ctx_t)
         feat = self.post_norm(ctx_t + gru_out).transpose(1, 2)
         feat = self.drop(feat)
         return self.scenario_head(feat), self.regime_head(feat)

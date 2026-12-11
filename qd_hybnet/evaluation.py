@@ -57,10 +57,25 @@ def pool_row_probs_to_quantum100(row_probs, Q=100):
     return p_frame / p_frame.sum(axis=1, keepdims=True)
 
 
+def _match_frame_rows(prob_mat, target_rows):
+    """Pad or trim a frame probability matrix cleanly to match target_rows."""
+    if len(prob_mat) == target_rows:
+        return prob_mat
+    if len(prob_mat) > target_rows:
+        return prob_mat[:target_rows]
+    pad = np.repeat(prob_mat[-1:], target_rows - len(prob_mat), axis=0)
+    return np.vstack([prob_mat, pad])
+
+
 def fuse_4_backbones(
     pa, pb, pc, pd_prob, weights=(0.38, 0.23, 0.20, 0.19), alpha=0.55
 ):
     """Combine 4 backbone probability matrices via hybrid linear + log-linear pooling."""
+    target_rows = max(len(pa), len(pb), len(pc), len(pd_prob))
+    pa = _match_frame_rows(pa, target_rows)
+    pb = _match_frame_rows(pb, target_rows)
+    pc = _match_frame_rows(pc, target_rows)
+    pd_prob = _match_frame_rows(pd_prob, target_rows)
     w1, w2, w3, w4 = weights
     lin_p = w1 * pa + w2 * pb + w3 * pc + w4 * pd_prob
     geo_log = (
