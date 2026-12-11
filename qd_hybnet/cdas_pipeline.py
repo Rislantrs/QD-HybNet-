@@ -547,15 +547,25 @@ def run_cdas_aqm_suite(last_bundle, priors, test_file_dfs, artifacts_dir="./repr
     df_aqm = pd.DataFrame(aqm_rows)
     df_aqm.to_csv(os.path.join(artifacts_dir, "cdas_aqm_benchmark.csv"), index=False)
 
-    fig, ax = plt.subplots(figsize=(10, 5))
-    for _, r in df_aqm.iterrows():
-        c = "red" if "Drop-Tail" in r["Controller"] else ("orange" if "Static" in r["Controller"] else ("green" if "Conf-Gated" in r["Controller"] or "ConfGate" in r["Controller"] else ("purple" if "Oracle" in r["Controller"] else "steelblue")))
-        ax.scatter(r["overflow_drop_pct"], r["mean_queue"], color=c, s=110, alpha=0.88)
-        ax.annotate(r["Controller"], (r["overflow_drop_pct"], r["mean_queue"]), xytext=(5, 3), textcoords="offset points", fontsize=8)
-    ax.set_xlabel("Buffer Overflow Tail-Drop Rate (%) [Lower = Better]")
-    ax.set_ylabel("Mean Router Queue Length (packets) [Lower = Lower Delay]")
-    ax.set_title("CDAS Closed-Loop AQM Performance (Confidence Gate vs Baselines)")
-    ax.grid(True, alpha=0.3)
+    fig, axes = plt.subplots(1, 2, figsize=(13, 5))
+    for ax_idx, (x_col, x_scale, x_lbl, title_sfx) in enumerate([
+        ("p99_queue", 1000.0, "P99 Tail Queue Length (k packets) [Lower = Better]", "(a) Mean vs. P99 Tail Queue"),
+        ("early_aqm_drop_pct", 1.0, "Early AQM Marking/Drop Rate (%)", "(b) Delay vs. Early Drop Trade-Off"),
+    ]):
+        ax = axes[ax_idx]
+        for idx_r, r in df_aqm.iterrows():
+            name = r["Controller"]
+            c = "red" if "Drop-Tail" in name else ("orange" if "Static" in name else ("green" if "Conf-Gated" in name or "ConfGate" in name else ("purple" if "Oracle" in name else "steelblue")))
+            xv = r[x_col] / x_scale
+            yv = r["mean_queue"] / 1000.0
+            ax.scatter(xv, yv, color=c, s=110, alpha=0.88)
+            dy = 6 if idx_r % 2 == 0 else -12
+            ax.annotate(name, (xv, yv), xytext=(6, dy), textcoords="offset points", fontsize=7.5)
+        ax.set_xlabel(x_lbl)
+        ax.set_ylabel("Mean Router Queue Length (k packets)")
+        ax.set_title(title_sfx)
+        ax.grid(True, alpha=0.3)
+    fig.suptitle("CDAS Closed-Loop AQM Performance (Confidence Gate vs Baselines)", fontsize=12)
     plt.tight_layout()
     plt.savefig(os.path.join(artifacts_dir, "fig_cdas_aqm_tradeoff.png"), dpi=300)
     plt.show()

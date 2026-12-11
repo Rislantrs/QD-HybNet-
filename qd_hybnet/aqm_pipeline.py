@@ -415,6 +415,7 @@ def evaluate_causal_model_record(
         "Train Time (s)": round(train_time_s, 1),
         "Causal Latency (ms/1k)": round(lat_ms_1k, 3),
         "_aqm_mode": aqm_sched_mode,
+        "_lookahead_lag": lookahead_lag,
         "_step_probs": step_probs_list,
         "_frame_probs": completed_frame_probs_list,
     }
@@ -458,7 +459,10 @@ def run_aqm_closed_loop_all_models(causal_records, test_file_dfs, Q=100, artifac
                 sched = causal_step_regime_schedule(len(df_f), step_probs=rec["_step_probs"][idx], Q=Q)
             else:
                 sched = causal_step_regime_schedule(
-                    len(df_f), completed_frame_probs=rec["_frame_probs"][idx], Q=Q
+                    len(df_f),
+                    completed_frame_probs=rec["_frame_probs"][idx],
+                    Q=Q,
+                    lookahead_lag=rec.get("_lookahead_lag", 0),
                 )
             f_res.append(
                 simulate_aqm_trace(
@@ -492,27 +496,55 @@ def run_aqm_closed_loop_all_models(causal_records, test_file_dfs, Q=100, artifac
     df_causal = pd.DataFrame([{k: r[k] for k in clean_cols} for r in causal_records])
     df_causal.to_csv(os.path.join(artifacts_dir, "causal_streaming_benchmark.csv"), index=False)
 
-    # Plot AQM Mean Queue vs Overflow Drop Rate
-    fig, ax = plt.subplots(figsize=(11, 5.5))
-    for _, r in df_aqm.iterrows():
-        c = "red" if "Drop-Tail" in r["Controller / Model"] else (
-            "orange" if "Static RED" in r["Controller / Model"] else (
-                "green" if "QD-HybNet" in r["Controller / Model"] else (
-                    "purple" if "Oracle" in r["Controller / Model"] else "steelblue"
+    # Plot 2-panel causal AQM Pareto trade-offs (avoids X=0 collision when B_max prevents overflow)
+    fig, axes = plt.subplots(1, 2, figsize=(14, 5.5))
+    key_offsets = {
+        "0a. Baseline: Drop-Tail (FIFO)": (-10, -14),
+        "0b. Baseline: Static RED": (-10, 10),
+        "9. Causal WaveNet-TCN (18-Ch)": (8, 12),
+        "1b. LightGBM + Streaming Viterbi (lag=0)": (8, -12),
+        "20. Causal Arch B (Edge Pyr-100x+Vit)": (8, 8),
+        "21. Causal QD-HybNet (StreamVit lag=0)": (8, -4),
+        "21. Causal QD-HybNet (StreamVit lag=2)": (-80, 12),
+        "Z. Oracle Ground-Truth Regime AQM": (8, -16),
+    }
+
+    for ax_idx, (x_col, x_scale, x_lbl, title_sfx) in enumerate([
+        ("p99_queue", 1000.0, "P99 Tail Queue Length (k packets) [Lower = Better]", "(a) Mean vs. P99 Tail Queue"),
+        ("early_aqm_drop_pct", 1.0, "Early AQM Marking/Drop Rate (%) [Pareto Trade-Off]", "(b) Delay vs. Early Drop Trade-Off"),
+    ]):
+        ax = axes[ax_idx]
+        for _, r in df_aqm.iterrows():
+            name = r["Controller / Model"]
+            c = "red" if "Drop-Tail" in name else (
+                "orange" if "Static RED" in name else (
+                    "green" if "QD-HybNet" in name else (
+                        "purple" if "Oracle" in name else (
+                            "teal" if "WaveNet-TCN" in name else "steelblue"
+                        )
+                    )
                 )
             )
-        )
-        m = "s" if "Drop-Tail" in r["Controller / Model"] or "Static" in r["Controller / Model"] else (
-            "*" if "QD-HybNet" in r["Controller / Model"] else "o"
-        )
-        sz = 180 if m == "*" else 80
-        ax.scatter(r["overflow_drop_pct"], r["mean_queue"], color=c, marker=m, s=sz, alpha=0.85)
-        if any(k in r["Controller / Model"] for k in ["Drop-Tail", "Static RED", "QD-HybNet", "CausalArchB", "BiGRU", "LightGBM", "Oracle"]):
-            ax.annotate(r["Controller / Model"], (r["overflow_drop_pct"], r["mean_queue"]), xytext=(5, 4), textcoords="offset points", fontsize=8)
-    ax.set_xlabel("Buffer Overflow Tail-Drop Rate (%) [Lower = Better]")
-    ax.set_ylabel("Mean Router Queue Length (packets) [Lower = Lower Delay]")
-    ax.set_title("Trace-Driven Closed-Loop AQM Trade-Off Across All Models (Hold-Out Traces)")
-    ax.grid(True, alpha=0.3)
+            m = "s" if ("Drop-Tail" in name or "Static" in name) else (
+                "*" if ("QD-HybNet" in name or "Oracle" in name or "WaveNet-TCN" in name) else "o"
+            )
+            sz = 170 if m == "*" else 70
+            xv = r[x_col] / x_scale
+            yv = r["mean_queue"] / 1000.0
+            ax.scatter(xv, yv, color=c, marker=m, s=sz, alpha=0.85)
+            if name in key_offsets:
+                dx, dy = key_offsets[name]
+                short_name = name.replace("Baseline: ", "").replace(" (18-Ch)", "").replace(" Ground-Truth Regime AQM", "")
+                ax.annotate(
+                    short_name, (xv, yv), xytext=(dx, dy), textcoords="offset points",
+                    fontsize=8, arrowprops={"arrowstyle": "-", "alpha": 0.4, "lw": 0.8}
+                )
+        ax.set_xlabel(x_lbl)
+        ax.set_ylabel("Mean Router Queue Length (k packets)")
+        ax.set_title(title_sfx)
+        ax.grid(True, alpha=0.3)
+
+    fig.suptitle("Trace-Driven Closed-Loop AQM Trade-Off Across Causal Models (Hold-Out Traces)", fontsize=12)
     plt.tight_layout()
     plt.savefig(os.path.join(artifacts_dir, "fig_aqm_queue_vs_overflow.png"), dpi=300)
     plt.show()
