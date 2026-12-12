@@ -44,9 +44,30 @@ SHAP_EXTRA_6_CHANNELS = [
 
 CHANNELS_24 = CORE_18_CHANNELS + SHAP_EXTRA_6_CHANNELS
 
+CDAS_EXTRA_12_CHANNELS = SHAP_EXTRA_6_CHANNELS + [
+    "vin_tsz",
+    "q_tsz",
+    "vin_mean_1800",
+    "vin_mc_rate_200",
+    "q_max_600",
+    "loss_rate_600",
+]
 
-def extract_telemetry_features(df, include_tabular_extras=True, causal=False):
-    """Extract row-level queue-physics and rolling descriptors (24-Ch waveform or 64D tabular)."""
+CDAS_30_CHANNELS = CORE_18_CHANNELS + CDAS_EXTRA_12_CHANNELS
+
+
+def _time_since_zero_causal(is_zero_bool):
+    """Return log1p steps elapsed since most recent zero entry (strictly causal <= t)."""
+    arr = np.asarray(is_zero_bool, dtype=bool)
+    idx = np.arange(len(arr), dtype=np.int32)
+    last_zero = np.maximum.accumulate(np.where(arr, idx, -1))
+    return np.log1p((idx - last_zero).astype(np.float32))
+
+
+def extract_telemetry_features(
+    df, include_tabular_extras=True, causal=False, include_cdas_extras=False
+):
+    """Extract row-level queue-physics and rolling descriptors (18/24/30-Ch or 64D tabular)."""
     df_out = df.copy()
     col_map = {}
     for col in df_out.columns:
@@ -134,6 +155,24 @@ def extract_telemetry_features(df, include_tabular_extras=True, causal=False):
         df_out["vin_lin"].rolling(600, min_periods=1, center=use_center).sum()
         / act_cnt_600
     )
+
+    if include_cdas_extras:
+        df_out["vin_tsz"] = _time_since_zero_causal(raw_vin == 0)
+        df_out["q_tsz"] = _time_since_zero_causal(raw_q == 0)
+        df_out["vin_mean_1800"] = (
+            df_out["vin_lin"].rolling(1800, min_periods=1, center=use_center).mean()
+        )
+        above_mean = (df_out["vin_lin"] > df_out["vin_mean_120"]).astype(np.float32)
+        mc_sw = (above_mean.diff().fillna(0).abs() > 0).astype(np.float32)
+        df_out["vin_mc_rate_200"] = (
+            mc_sw.rolling(200, min_periods=1, center=use_center).mean()
+        )
+        df_out["q_max_600"] = (
+            df_out["log_q"].rolling(600, min_periods=1, center=use_center).max()
+        )
+        df_out["loss_rate_600"] = (
+            df_out["loss_proxy"].rolling(600, min_periods=1, center=use_center).mean()
+        )
 
     if include_tabular_extras:
         for win in [30, 120, 300, 600]:

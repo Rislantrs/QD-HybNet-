@@ -41,10 +41,12 @@ class CausalSEBlock1D(nn.Module):
         )
 
     def forward(self, x):
+        orig_dtype = x.dtype
+        x_f = x.float()
         lengths = torch.arange(
-            1, x.shape[-1] + 1, device=x.device, dtype=x.dtype
+            1, x.shape[-1] + 1, device=x.device, dtype=torch.float32
         ).view(1, 1, -1)
-        cum_mean = torch.cumsum(x, dim=-1) / lengths
+        cum_mean = (torch.cumsum(x_f, dim=-1) / lengths).to(orig_dtype)
         gates = self.fc(cum_mean.transpose(1, 2)).transpose(1, 2)
         return x * gates
 

@@ -19,6 +19,18 @@ from qd_hybnet.streaming_decoders import (
     tune_causal_decoders_on_val,
 )
 
+try:
+    import numpy as np
+    import pandas as pd
+    import torch
+
+    from qd_hybnet.cdas_model import CDAS_TCN_V3, verify_cdas_dual_head_causality
+    from qd_hybnet.features import CDAS_30_CHANNELS, extract_telemetry_features
+
+    HAS_ML_STACK = True
+except ImportError:
+    HAS_ML_STACK = False
+
 
 class TestCdasCore(unittest.TestCase):
     def test_mle_estimates_grid_and_duration_without_magic_constants(self):
@@ -128,6 +140,29 @@ class TestCdasCore(unittest.TestCase):
             preds_out, sm_out = apply_causal_decoder(val_probs, key, best_cfg[key], train_priors=priors)
             self.assertEqual(len(preds_out[0]), 80)
             self.assertEqual(len(sm_out[0]), 80)
+
+    @unittest.skipUnless(HAS_ML_STACK, "Requires numpy, pandas, and torch")
+    def test_cdas_v3_features_and_model_prefix_causality(self):
+        n_rows, split = 2500, 1200
+        rng = np.random.default_rng(7)
+        df_a = pd.DataFrame(
+            {
+                "portPktIn": rng.integers(0, 50000, size=n_rows).astype(np.float32),
+                "portPktOut": rng.integers(0, 45000, size=n_rows).astype(np.float32),
+                "qSize": rng.integers(0, 120000, size=n_rows).astype(np.float32),
+            }
+        )
+        df_b = df_a.copy()
+        df_b.iloc[split:, :] = 0.0
+
+        fa = extract_telemetry_features(df_a, include_tabular_extras=False, causal=True, include_cdas_extras=True)
+        fb = extract_telemetry_features(df_b, include_tabular_extras=False, causal=True, include_cdas_extras=True)
+        diff_feat = float(np.max(np.abs(fa[CDAS_30_CHANNELS].iloc[:split].values - fb[CDAS_30_CHANNELS].iloc[:split].values)))
+        self.assertLess(diff_feat, 1e-6)
+
+        mdl = CDAS_TCN_V3(in_channels=len(CDAS_30_CHANNELS), base_c=48, n_blocks=4)
+        max_leak = verify_cdas_dual_head_causality(mdl, channels=len(CDAS_30_CHANNELS), seq_len=400, split_idx=200)
+        self.assertLess(max_leak, 1e-5)
 
 
 if __name__ == "__main__":

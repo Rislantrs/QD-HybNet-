@@ -16,6 +16,8 @@ _EXPORTS = {
     "CORE_18_CHANNELS": (".features", "CORE_18_CHANNELS"),
     "SHAP_EXTRA_6_CHANNELS": (".features", "SHAP_EXTRA_6_CHANNELS"),
     "CHANNELS_24": (".features", "CHANNELS_24"),
+    "CDAS_EXTRA_12_CHANNELS": (".features", "CDAS_EXTRA_12_CHANNELS"),
+    "CDAS_30_CHANNELS": (".features", "CDAS_30_CHANNELS"),
     "extract_telemetry_features": (".features", "extract_telemetry_features"),
     "extract_quantum100_frames": (".features", "extract_quantum100_frames"),
     "fit_scaler_on_files": (".features", "fit_scaler_on_files"),

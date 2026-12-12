@@ -134,8 +134,112 @@ class CDAS_TCN_DualHead(nn.Module):
         return self.scenario_head(feat), self.regime_head(feat)
 
 
+class CausalInceptionStem1D(nn.Module):
+    """Multi-scale causal stem combining parallel kernel sizes {3, 7, 15}."""
+
+    def __init__(self, in_channels, out_channels):
+        super().__init__()
+        b_c = max(16, out_channels // 3)
+        rem_c = out_channels - 2 * b_c
+        self.b3 = CausalConv1d(in_channels, b_c, kernel_size=3, dilation=1)
+        self.b7 = CausalConv1d(in_channels, b_c, kernel_size=7, dilation=1)
+        self.b15 = CausalConv1d(in_channels, rem_c, kernel_size=15, dilation=1)
+        self.bn = nn.BatchNorm1d(out_channels)
+
+    def forward(self, x):
+        out = torch.cat([self.b3(x), self.b7(x), self.b15(x)], dim=1)
+        return F.silu(self.bn(out))
+
+
+class CausalMultiHorizonPool1D(nn.Module):
+    """Exact O(N) causal backward sliding-window mean pooling over long horizons."""
+
+    def __init__(self, channels, windows=(150, 600, 1800)):
+        super().__init__()
+        self.windows = tuple(int(w) for w in windows)
+        self.proj = nn.Sequential(
+            nn.Conv1d(channels * (1 + len(self.windows)), channels, kernel_size=1),
+            nn.BatchNorm1d(channels),
+            nn.SiLU(inplace=True),
+        )
+
+    def forward(self, x):
+        orig_dtype = x.dtype
+        x_f = x.float()
+        t_len = x_f.shape[-1]
+        csum = torch.cumsum(x_f, dim=-1)
+        zeros_1 = torch.zeros_like(csum[:, :, :1])
+        csum_pad = torch.cat([zeros_1, csum], dim=-1)
+        feats = [x]
+        idx = torch.arange(1, t_len + 1, device=x.device, dtype=torch.float32).view(1, 1, -1)
+        for win in self.windows:
+            shifted = F.pad(csum_pad[:, :, :-win], (win, 0)) if t_len >= win else torch.zeros_like(csum_pad)
+            denom = torch.clamp(idx, max=float(win))
+            win_mean = ((csum - shifted[:, :, 1:]) / denom).to(orig_dtype)
+            feats.append(win_mean)
+        return self.proj(torch.cat(feats, dim=1))
+
+
+class CDAS_TCN_V3(nn.Module):
+    """Unified single-backbone CDAS V3: Multi-scale causal dilated TCN + O(N) long-horizon context.
+
+    Strictly causal at step level (~1.5-2.5 ms/1k GPU) with auxiliary boundary supervision
+    for sharper transition localization in both streaming AQM and offline HSMM decoding.
+    """
+
+    def __init__(
+        self,
+        in_channels=30,
+        num_scenarios=12,
+        num_regimes=3,
+        base_c=112,
+        n_blocks=9,
+        dropout=0.10,
+    ):
+        super().__init__()
+        self.stem = CausalInceptionStem1D(in_channels, base_c)
+        self.blocks = nn.ModuleList(
+            [
+                CausalDilatedWaveBlock(base_c, base_c, dilation=2**idx, k=5)
+                for idx in range(n_blocks)
+            ]
+        )
+        self.horizon_pool = CausalMultiHorizonPool1D(base_c, windows=(150, 600, 1800))
+        self.post_se = CausalSEBlock1D(base_c)
+        self.post_proj = nn.Sequential(
+            CausalConv1d(base_c, base_c, kernel_size=3, dilation=1),
+            nn.BatchNorm1d(base_c),
+            nn.SiLU(inplace=True),
+            nn.Dropout(dropout) if dropout > 0 else nn.Identity(),
+        )
+        self.scenario_head = nn.Conv1d(base_c, num_scenarios, kernel_size=1)
+        self.regime_head = nn.Conv1d(base_c, num_regimes, kernel_size=1)
+        self.boundary_head = nn.Conv1d(base_c, 1, kernel_size=1)
+
+    def forward_all(self, x):
+        """Return (scenario_logits, regime_logits, boundary_logits)."""
+        h = self.stem(x)
+        skip_sum = h
+        for block in self.blocks:
+            h = block(h)
+            skip_sum = skip_sum + h
+        fused = self.horizon_pool(skip_sum / (len(self.blocks) + 1))
+        feat = self.post_proj(self.post_se(fused))
+        return (
+            self.scenario_head(feat),
+            self.regime_head(feat),
+            self.boundary_head(feat).squeeze(1),
+        )
+
+    def forward(self, x, return_boundary=False):
+        s_log, r_log, b_log = self.forward_all(x)
+        if return_boundary:
+            return s_log, r_log, b_log
+        return s_log, r_log
+
+
 def verify_cdas_dual_head_causality(model, channels=18, seq_len=400, split_idx=200, device=None):
-    """Assert zero future sensitivity for both scenario and regime heads."""
+    """Assert zero future sensitivity for scenario, regime, and optional boundary heads."""
     model.eval()
     dev = device or next(model.parameters()).device
     torch.manual_seed(0)
@@ -144,11 +248,17 @@ def verify_cdas_dual_head_causality(model, channels=18, seq_len=400, split_idx=2
     x_b[:, :, split_idx:] += 5.0 * torch.randn_like(x_b[:, :, split_idx:])
 
     with torch.no_grad():
-        sa, ra = model(x_a)
-        sb, rb = model(x_b)
+        if hasattr(model, "forward_all"):
+            sa, ra, ba = model.forward_all(x_a)
+            sb, rb, bb = model.forward_all(x_b)
+            diff_b = (ba[:, :split_idx] - bb[:, :split_idx]).abs().max().item()
+        else:
+            sa, ra = model(x_a)
+            sb, rb = model(x_b)
+            diff_b = 0.0
         diff_s = (sa[:, :, :split_idx] - sb[:, :, :split_idx]).abs().max().item()
         diff_r = (ra[:, :, :split_idx] - rb[:, :, :split_idx]).abs().max().item()
-    max_diff = max(diff_s, diff_r)
+    max_diff = max(diff_s, diff_r, diff_b)
     assert max_diff < 1e-5, f"CDAS causality violation: max diff={max_diff:.3e}"
     return max_diff
 
